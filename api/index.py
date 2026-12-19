@@ -30,9 +30,7 @@ CLINIC_TIME_SLOTS = [
     "16:30",
 ]
 
-DEFAULT_LIVE_MODEL = os.getenv(
-    "GEMINI_LIVE_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025"
-)
+DEFAULT_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-4-live")
 
 app = FastAPI(
     title="MediFlow AI — Voice Receptionist API",

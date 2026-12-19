@@ -290,7 +290,7 @@ export default function HomePage() {
                 </span>
               </h1>
               <p className="text-xs text-slate-400">
-                Gemini Live API • FastAPI • Next.js • Neon Postgres
+                {health.live_model || "gemini-4-live"} (WebSocket) • FastAPI • Neon Postgres
               </p>
             </div>
           </div>

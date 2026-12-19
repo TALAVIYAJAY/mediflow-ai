@@ -27,7 +27,7 @@ flowchart LR
 | :--- | :--- |
 | `GEMINI_API_KEY` | Google AI Studio API key (server-side only) |
 | `DATABASE_URL` | Neon Serverless Postgres connection string (auto-injected by Vercel Storage) |
-| `GEMINI_LIVE_MODEL` | Optional override (default: `gemini-2.5-flash-native-audio-preview-12-2025`) |
+| `GEMINI_LIVE_MODEL` | Optional override (default: `gemini-4-live`) |
 
 ## Project Structure
 ```text

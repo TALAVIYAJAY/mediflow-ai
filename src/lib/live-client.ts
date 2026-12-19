@@ -39,7 +39,20 @@ function nowLabel(): string {
   });
 }
 
-function float32ToPcm16Base64(float32: Float32Array, inputSampleRate: number): string {
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function float32ToPcm16Buffer(
+  float32: Float32Array,
+  inputSampleRate: number
+): ArrayBuffer {
   const targetRate = 16000;
   let samples: Float32Array;
 
@@ -67,14 +80,7 @@ function float32ToPcm16Base64(float32: Float32Array, inputSampleRate: number): s
     const s = Math.max(-1, Math.min(1, samples[i]));
     pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
   }
-
-  const bytes = new Uint8Array(pcm16.buffer);
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
+  return pcm16.buffer;
 }
 
 function base64Pcm16ToFloat32(base64: string): Float32Array<ArrayBuffer> {
@@ -96,6 +102,7 @@ export class GeminiLiveVoiceClient {
   private micStream: MediaStream | null = null;
   private inputCtx: AudioContext | null = null;
   private outputCtx: AudioContext | null = null;
+  private workletNode: AudioWorkletNode | null = null;
   private processor: ScriptProcessorNode | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private activeSources = new Set<AudioBufferSourceNode>();
@@ -142,26 +149,35 @@ export class GeminiLiveVoiceClient {
     this.assistantDraft = "";
     this.userDraft = "";
 
-    // 1. Request microphone access immediately
-    let stream: MediaStream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-      this.micStream = stream;
-    } catch {
-      this.callbacks.onStateChange("error");
-      this.callbacks.onError(
-        "Microphone permission denied. Please allow microphone access to start a voice call."
-      );
-      return;
-    }
+    // 1. Run mic permission + ephemeral token fetch in parallel for faster call setup
+    const tokenPromise = fetch("/api/py/token", { method: "POST" }).then(
+      async (res) => {
+        const json = await res.json();
+        if (!res.ok) {
+          throw new Error(
+            json.detail || json.error || "Failed to initialize voice session token."
+          );
+        }
+        return json as {
+          token: string;
+          model: string;
+          systemInstruction: string;
+          tools: unknown[];
+        };
+      }
+    );
 
-    // 2. Request short-lived ephemeral token from our Next.js backend
+    const micPromise = navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        sampleRate: { ideal: 16000 },
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+
+    let stream: MediaStream;
     let tokenData: {
       token: string;
       model: string;
@@ -170,32 +186,39 @@ export class GeminiLiveVoiceClient {
     };
 
     try {
-      const res = await fetch("/api/py/token", { method: "POST" });
-      const json = await res.json();
-      if (!res.ok) {
-        throw new Error(json.error || "Failed to initialize voice session token.");
-      }
-      tokenData = json;
+      [stream, tokenData] = await Promise.all([micPromise, tokenPromise]);
+      this.micStream = stream;
     } catch (err) {
       this.stopMedia();
       this.callbacks.onStateChange("error");
+      const msg =
+        err instanceof Error ? err.message : "Could not start voice call.";
       this.callbacks.onError(
-        err instanceof Error ? err.message : "Could not connect to token server."
+        msg.toLowerCase().includes("permission") ||
+          msg.toLowerCase().includes("denied")
+          ? "Microphone permission denied. Please allow microphone access to start a voice call."
+          : msg
       );
       return;
     }
 
-    // 3. Prepare output audio context (24kHz for Gemini native audio)
-    this.outputCtx = new AudioContext({ sampleRate: 24000 });
+    // 2. Prepare low-latency output AudioContext (24 kHz for Gemini native audio)
+    this.outputCtx = new AudioContext({
+      sampleRate: 24000,
+      latencyHint: "interactive",
+    });
     this.nextPlayTime = this.outputCtx.currentTime;
 
-    // 4. Open direct low-latency WebSocket to Gemini Live API
+    // 3. Direct browser-to-Google WebSocket (zero backend proxy latency)
     const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained?access_token=${encodeURIComponent(
       tokenData.token
     )}`;
 
     const ws = new WebSocket(wsUrl);
+    ws.binaryType = "arraybuffer";
     this.ws = ws;
+
+    const connectStart = performance.now();
 
     ws.onopen = () => {
       const modelName = tokenData.model.startsWith("models/")
@@ -230,20 +253,26 @@ export class GeminiLiveVoiceClient {
     ws.onmessage = async (event) => {
       try {
         const raw =
-          event.data instanceof Blob ? await event.data.text() : String(event.data);
+          event.data instanceof ArrayBuffer
+            ? new TextDecoder().decode(event.data)
+            : event.data instanceof Blob
+            ? await event.data.text()
+            : String(event.data);
         const msg = JSON.parse(raw);
 
         if (msg.setupComplete) {
+          const setupMs = Math.round(performance.now() - connectStart);
           this.startedAt = Date.now();
           this.callbacks.onStateChange("listening");
           this.callbacks.onTranscript({
             id: `sys-${Date.now()}`,
             role: "system",
-            text: "Connected to Maya (MediFlow AI Voice Receptionist). Speak naturally.",
+            text: `Connected to Maya (${tokenData.model} • WebSocket ready in ${setupMs} ms). Speak naturally.`,
             timestamp: nowLabel(),
           });
-          this.startMicStreaming(stream);
-          // Prompt Maya to greet the caller warmly
+          await this.startMicStreaming(stream);
+
+          // Trigger a brief warm greeting immediately
           ws.send(
             JSON.stringify({
               clientContent: {
@@ -252,7 +281,7 @@ export class GeminiLiveVoiceClient {
                     role: "user",
                     parts: [
                       {
-                        text: "Hello! (A caller just connected. Please greet them warmly in one short sentence and ask how you can help.)",
+                        text: "Caller connected. Greet them warmly in one short sentence and ask how you can help.",
                       },
                     ],
                   },
@@ -272,7 +301,7 @@ export class GeminiLiveVoiceClient {
         const serverContent = msg.serverContent;
         if (!serverContent) return;
 
-        // Handle user barge-in / interruption
+        // Instant barge-in / interruption handling
         if (serverContent.interrupted) {
           this.flushAudioQueue();
           this.assistantDraft = "";
@@ -294,7 +323,10 @@ export class GeminiLiveVoiceClient {
         const parts = serverContent.modelTurn?.parts;
         if (Array.isArray(parts)) {
           for (const part of parts) {
-            if (part?.inlineData?.data && part?.inlineData?.mimeType?.startsWith("audio/pcm")) {
+            if (
+              part?.inlineData?.data &&
+              part?.inlineData?.mimeType?.startsWith("audio/pcm")
+            ) {
               this.playPcm24k(part.inlineData.data);
               this.callbacks.onStateChange("speaking");
             }
@@ -356,41 +388,66 @@ export class GeminiLiveVoiceClient {
     });
   }
 
-  private startMicStreaming(stream: MediaStream) {
-    const inputCtx = new AudioContext();
+  private sendPcmChunk(pcmBuffer: ArrayBuffer) {
+    if (this.muted || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const base64Audio = arrayBufferToBase64(pcmBuffer);
+    this.ws.send(
+      JSON.stringify({
+        realtimeInput: {
+          audio: {
+            data: base64Audio,
+            mimeType: "audio/pcm;rate=16000",
+          },
+        },
+      })
+    );
+  }
+
+  private async startMicStreaming(stream: MediaStream): Promise<void> {
+    const inputCtx = new AudioContext({
+      sampleRate: 16000,
+      latencyHint: "interactive",
+    });
     this.inputCtx = inputCtx;
     const source = inputCtx.createMediaStreamSource(stream);
     this.sourceNode = source;
-    const processor = inputCtx.createScriptProcessor(4096, 1, 1);
+
+    // Preferred path: dedicated off-thread AudioWorklet (~64 ms chunks, zero main-thread jank)
+    if (inputCtx.audioWorklet) {
+      try {
+        await inputCtx.audioWorklet.addModule("/pcm-processor.js");
+        const workletNode = new AudioWorkletNode(
+          inputCtx,
+          "pcm-capture-processor",
+          { processorOptions: { chunkSize: 1024 } }
+        );
+        workletNode.port.onmessage = (event) => {
+          const { pcm, rms } = event.data as { pcm: ArrayBuffer; rms: number };
+          this.callbacks.onAudioLevel(this.muted ? 0 : Math.min(1, rms * 5));
+          this.sendPcmChunk(pcm);
+        };
+        source.connect(workletNode);
+        this.workletNode = workletNode;
+        return;
+      } catch (err) {
+        console.warn("AudioWorklet unavailable, falling back to ScriptProcessor:", err);
+      }
+    }
+
+    // Fallback for legacy browsers
+    const processor = inputCtx.createScriptProcessor(2048, 1, 1);
     this.processor = processor;
-
     processor.onaudioprocess = (event) => {
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
       const inputData = event.inputBuffer.getChannelData(0);
-
-      // Compute RMS volume for orb pulse
       let sum = 0;
       for (let i = 0; i < inputData.length; i++) {
         sum += inputData[i] * inputData[i];
       }
       const rms = Math.sqrt(sum / inputData.length);
       this.callbacks.onAudioLevel(this.muted ? 0 : Math.min(1, rms * 5));
-
       if (this.muted) return;
-
-      const base64Audio = float32ToPcm16Base64(inputData, inputCtx.sampleRate);
-      this.ws.send(
-        JSON.stringify({
-          realtimeInput: {
-            audio: {
-              data: base64Audio,
-              mimeType: "audio/pcm;rate=16000",
-            },
-          },
-        })
-      );
+      this.sendPcmChunk(float32ToPcm16Buffer(inputData, inputCtx.sampleRate));
     };
-
     source.connect(processor);
     processor.connect(inputCtx.destination);
   }
@@ -409,7 +466,10 @@ export class GeminiLiveVoiceClient {
     src.buffer = buffer;
     src.connect(this.outputCtx.destination);
 
-    const startTime = Math.max(this.outputCtx.currentTime, this.nextPlayTime);
+    // Small 40 ms jitter buffer prevents pops/stuttering while staying real-time
+    const now = this.outputCtx.currentTime;
+    const startTime =
+      this.nextPlayTime > now ? this.nextPlayTime : now + 0.04;
     src.start(startTime);
     this.nextPlayTime = startTime + buffer.duration;
 
@@ -580,6 +640,11 @@ export class GeminiLiveVoiceClient {
   }
 
   private stopMedia(): void {
+    if (this.workletNode) {
+      this.workletNode.disconnect();
+      this.workletNode.port.onmessage = null;
+      this.workletNode = null;
+    }
     if (this.processor) {
       this.processor.disconnect();
       this.processor.onaudioprocess = null;
