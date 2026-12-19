@@ -54,7 +54,12 @@ _db_initialized = False
 
 
 def get_database_url() -> str:
-    url = os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL")
+    url = (
+        os.getenv("DATABASE_URL")
+        or os.getenv("POSTGRES_URL")
+        or os.getenv("STORAGE_DATABASE_URL")
+        or os.getenv("STORAGE_POSTGRES_URL")
+    )
     if not url:
         raise HTTPException(
             status_code=500,
@@ -269,7 +274,12 @@ def health_check():
         "backend": "FastAPI on Vercel",
         "live_model": DEFAULT_LIVE_MODEL,
         "has_gemini_key": bool(os.getenv("GEMINI_API_KEY")),
-        "has_database_url": bool(os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL")),
+        "has_database_url": bool(
+            os.getenv("DATABASE_URL")
+            or os.getenv("POSTGRES_URL")
+            or os.getenv("STORAGE_DATABASE_URL")
+            or os.getenv("STORAGE_POSTGRES_URL")
+        ),
     }
 
 

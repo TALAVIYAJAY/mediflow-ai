@@ -1,5 +1,7 @@
 # MediFlow AI — Real-Time Voice Receptionist
 
+**Live Demo:** [https://mediflow-ai-ashen.vercel.app](https://mediflow-ai-ashen.vercel.app)
+
 A clinically safe, real-time **Voice AI Clinic Receptionist** built with **Gemini Live API**, **Next.js (App Router)**, **FastAPI**, and **Neon Serverless Postgres** — deployed as a **single unified project on Vercel**.
 
 ## Architecture
