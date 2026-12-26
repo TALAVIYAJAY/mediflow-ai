@@ -39,9 +39,17 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
-      const json = await res.json();
-      if (!res.ok) {
-        throw new Error(json.detail || json.error || "Authentication failed.");
+      const rawText = await res.text();
+      let json: { detail?: string; error?: string; user?: AuthUser } = {};
+      try {
+        json = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        throw new Error(
+          rawText.slice(0, 180) || `Server returned an unexpected response (HTTP ${res.status}).`
+        );
+      }
+      if (!res.ok || !json.user) {
+        throw new Error(json.detail || json.error || `Request failed (HTTP ${res.status}).`);
       }
       onAuthenticated(json.user);
     } catch (err) {

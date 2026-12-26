@@ -16,6 +16,7 @@ if _API_DIR not in sys.path:
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from google import genai
 from pydantic import BaseModel, Field
 import psycopg
@@ -84,6 +85,19 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    """Guarantees every unexpected server error returns valid JSON, never plain text."""
+    if isinstance(exc, HTTPException):
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": f"Server error: {type(exc).__name__}: {str(exc)[:300]}",
+        },
+    )
 
 _db_initialized = False
 _pgvector_enabled = False
@@ -313,36 +327,90 @@ def ensure_db() -> None:
                 """
             )
 
-            # One-time migration: wipe legacy un-owned data & upgrade existing tables for multi-tenancy
+            # One-time migration: cleanly rebuild all user-scoped tables & wipe legacy data
             cur.execute("SELECT id FROM schema_migrations WHERE id = 'v3_auth_wipe';")
             if not cur.fetchone():
-                # Ensure user_id columns exist on older tables before wiping/constraining
-                for tbl in ("appointments", "call_logs", "patient_memory", "clinic_knowledge", "webhook_events"):
-                    cur.execute(
-                        f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;"
-                    )
-                for alter_sql in (
-                    "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS intent TEXT DEFAULT 'GENERAL_INQUIRY';",
-                    "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS urgency TEXT DEFAULT 'LOW';",
-                    "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS confidence REAL DEFAULT 0.85;",
-                    "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS needs_review BOOLEAN DEFAULT FALSE;",
-                    "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS review_status TEXT DEFAULT 'AUTO_RESOLVED';",
-                    "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS followup_message TEXT DEFAULT '';",
-                    "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS setup_latency_ms INTEGER DEFAULT 0;",
-                    "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS tool_calls_count INTEGER DEFAULT 0;",
-                    "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS est_cost_usd REAL DEFAULT 0;",
-                    "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS workflow_engine TEXT DEFAULT 'langgraph-multi-agent';",
-                    "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS staff_note TEXT DEFAULT '';",
-                    "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS audit_notes TEXT DEFAULT '';",
-                    "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS agent_trace JSONB DEFAULT '[]'::jsonb;",
-                ):
-                    cur.execute(alter_sql)
+                cur.execute("DROP TABLE IF EXISTS webhook_events CASCADE;")
+                cur.execute("DROP TABLE IF EXISTS webhook_settings CASCADE;")
+                cur.execute("DROP TABLE IF EXISTS call_logs CASCADE;")
+                cur.execute("DROP TABLE IF EXISTS appointments CASCADE;")
+                cur.execute("DROP TABLE IF EXISTS patient_memory CASCADE;")
+                cur.execute("DROP TABLE IF EXISTS clinic_knowledge CASCADE;")
 
-                # Erase all old pre-auth data as requested
-                cur.execute("TRUNCATE TABLE webhook_events, call_logs, appointments, patient_memory, clinic_knowledge RESTART IDENTITY CASCADE;")
-
-                # Replace legacy single-tenant webhook_settings table with user_id-keyed table
-                cur.execute("DROP TABLE IF EXISTS webhook_settings;")
+                cur.execute(
+                    """
+                    CREATE TABLE appointments (
+                        id SERIAL PRIMARY KEY,
+                        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                        patient_name TEXT NOT NULL,
+                        patient_phone TEXT NOT NULL,
+                        doctor_id INTEGER NOT NULL REFERENCES doctors(id) ON DELETE CASCADE,
+                        appointment_date DATE NOT NULL,
+                        time_slot TEXT NOT NULL,
+                        reason TEXT NOT NULL DEFAULT 'General consultation',
+                        status TEXT NOT NULL DEFAULT 'CONFIRMED',
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE call_logs (
+                        id SERIAL PRIMARY KEY,
+                        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                        duration_sec INTEGER NOT NULL DEFAULT 0,
+                        transcript TEXT NOT NULL DEFAULT '',
+                        summary TEXT NOT NULL DEFAULT '',
+                        is_emergency BOOLEAN NOT NULL DEFAULT FALSE,
+                        appointment_id INTEGER REFERENCES appointments(id) ON DELETE SET NULL,
+                        intent TEXT DEFAULT 'GENERAL_INQUIRY',
+                        urgency TEXT DEFAULT 'LOW',
+                        confidence REAL DEFAULT 0.85,
+                        needs_review BOOLEAN DEFAULT FALSE,
+                        review_status TEXT DEFAULT 'AUTO_RESOLVED',
+                        followup_message TEXT DEFAULT '',
+                        setup_latency_ms INTEGER DEFAULT 0,
+                        tool_calls_count INTEGER DEFAULT 0,
+                        est_cost_usd REAL DEFAULT 0,
+                        workflow_engine TEXT DEFAULT 'langgraph-multi-agent',
+                        staff_note TEXT DEFAULT '',
+                        audit_notes TEXT DEFAULT '',
+                        agent_trace JSONB DEFAULT '[]'::jsonb,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE patient_memory (
+                        id SERIAL PRIMARY KEY,
+                        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                        patient_phone TEXT NOT NULL,
+                        patient_name TEXT NOT NULL DEFAULT '',
+                        preferred_doctor TEXT NOT NULL DEFAULT '',
+                        preferences_note TEXT NOT NULL DEFAULT '',
+                        last_summary TEXT NOT NULL DEFAULT '',
+                        visit_count INTEGER NOT NULL DEFAULT 1,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    """
+                )
+                cur.execute(
+                    "CREATE UNIQUE INDEX idx_patient_memory_user_phone ON patient_memory (user_id, patient_phone);"
+                )
+                cur.execute(
+                    f"""
+                    CREATE TABLE clinic_knowledge (
+                        id SERIAL PRIMARY KEY,
+                        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                        title TEXT NOT NULL,
+                        category TEXT NOT NULL DEFAULT 'General',
+                        content TEXT NOT NULL,
+                        embedding {'vector(768)' if _pgvector_enabled else 'JSONB'},
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    """
+                )
                 cur.execute(
                     """
                     CREATE TABLE webhook_settings (
@@ -354,13 +422,22 @@ def ensure_db() -> None:
                     );
                     """
                 )
-
-                # Replace legacy single-tenant unique constraints
-                cur.execute("ALTER TABLE patient_memory DROP CONSTRAINT IF EXISTS patient_memory_patient_phone_key;")
                 cur.execute(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_patient_memory_user_phone ON patient_memory (user_id, patient_phone);"
+                    """
+                    CREATE TABLE webhook_events (
+                        id SERIAL PRIMARY KEY,
+                        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                        event_type TEXT NOT NULL,
+                        target_url TEXT NOT NULL,
+                        payload JSONB NOT NULL,
+                        http_status INTEGER NOT NULL DEFAULT 0,
+                        latency_ms INTEGER NOT NULL DEFAULT 0,
+                        success BOOLEAN NOT NULL DEFAULT FALSE,
+                        error_message TEXT NOT NULL DEFAULT '',
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    """
                 )
-                cur.execute("ALTER TABLE clinic_knowledge DROP CONSTRAINT IF EXISTS clinic_knowledge_title_key;")
 
                 cur.execute("INSERT INTO schema_migrations (id) VALUES ('v3_auth_wipe');")
 
@@ -736,8 +813,17 @@ def login(payload: LoginRequest, request: Request, response: Response):
             )
             user = cur.fetchone()
 
-    if not user or not verify_password(payload.password, user["password_hash"]):
-        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    if not user:
+        raise HTTPException(
+            status_code=401,
+            detail="No account found for this email. Please switch to 'Create Account' first.",
+        )
+
+    if not verify_password(payload.password, user["password_hash"]):
+        raise HTTPException(
+            status_code=401,
+            detail="Incorrect password. Please double-check and try again.",
+        )
 
     _ensure_webhook_row(user["id"])
     _set_session_cookie(response, request, user)
