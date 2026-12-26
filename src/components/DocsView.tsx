@@ -147,7 +147,11 @@ function CopyBlock({ code, label }: { code: string; label: string }) {
   );
 }
 
-export function DocsView() {
+interface DocsViewProps {
+  onOpenMcp: () => void;
+}
+
+export function DocsView({ onOpenMcp }: DocsViewProps) {
   return (
     <div className="space-y-6">
       {/* Top Swagger Launcher */}
@@ -170,14 +174,12 @@ export function DocsView() {
           >
             Open Swagger UI <ExternalLink className="w-3.5 h-3.5" />
           </a>
-          <a
-            href="/api/py/mcp"
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.09] text-emerald-300 text-xs font-semibold transition"
+          <button
+            onClick={onOpenMcp}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.09] text-emerald-300 text-xs font-semibold transition cursor-pointer"
           >
-            MCP Manifest <ExternalLink className="w-3.5 h-3.5" />
-          </a>
+            MCP Explorer <PlugZap className="w-3.5 h-3.5" />
+          </button>
         </div>
       </div>
 

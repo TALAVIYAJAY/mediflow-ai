@@ -17,6 +17,7 @@ import { KnowledgeView } from "@/components/KnowledgeView";
 import { AutomationsView } from "@/components/AutomationsView";
 import { AnalyticsView } from "@/components/AnalyticsView";
 import { DocsView } from "@/components/DocsView";
+import { McpModal } from "@/components/McpModal";
 import type {
   Analytics,
   Appointment,
@@ -39,6 +40,7 @@ export default function HomePage() {
   const [authChecking, setAuthChecking] = useState(true);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [activeView, setActiveView] = useState<NavView>("voice");
+  const [mcpOpen, setMcpOpen] = useState(false);
   const [voiceState, setVoiceState] = useState<VoiceState>("idle");
   const [muted, setMuted] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
@@ -329,6 +331,7 @@ export default function HomePage() {
       onSelectView={setActiveView}
       user={user}
       onLogout={handleLogout}
+      onOpenMcp={() => setMcpOpen(true)}
       health={health}
       pendingHitlCount={pendingHitlCount}
       loadingDb={loadingDb}
@@ -416,7 +419,9 @@ export default function HomePage() {
         />
       )}
 
-      {activeView === "docs" && <DocsView />}
+      {activeView === "docs" && <DocsView onOpenMcp={() => setMcpOpen(true)} />}
+
+      <McpModal open={mcpOpen} onClose={() => setMcpOpen(false)} />
     </AppShell>
   );
 }

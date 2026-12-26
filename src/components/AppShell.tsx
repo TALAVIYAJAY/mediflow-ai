@@ -24,6 +24,7 @@ interface AppShellProps {
   onSelectView: (view: NavView) => void;
   user: AuthUser;
   onLogout: () => void;
+  onOpenMcp: () => void;
   health: HealthStatus;
   pendingHitlCount: number;
   loadingDb: boolean;
@@ -82,6 +83,7 @@ export function AppShell({
   onSelectView,
   user,
   onLogout,
+  onOpenMcp,
   health,
   pendingHitlCount,
   loadingDb,
@@ -198,14 +200,15 @@ export function AppShell({
         </div>
 
         <div className="grid grid-cols-2 gap-2 text-[11px]">
-          <a
-            href="/api/py/mcp"
-            target="_blank"
-            rel="noreferrer"
-            className="flex items-center justify-center gap-1 py-2 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-emerald-300 border border-white/[0.06] transition"
+          <button
+            onClick={() => {
+              setDrawerOpen(false);
+              onOpenMcp();
+            }}
+            className="flex items-center justify-center gap-1 py-2 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-emerald-300 border border-white/[0.06] transition cursor-pointer"
           >
-            MCP <ExternalLink className="w-3 h-3" />
-          </a>
+            MCP
+          </button>
           <a
             href="/api/py/docs"
             target="_blank"
