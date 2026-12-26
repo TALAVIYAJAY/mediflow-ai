@@ -7,6 +7,8 @@ import {
   BookOpen,
   Calendar,
   ExternalLink,
+  FileCode2,
+  LogOut,
   Menu,
   Mic,
   RefreshCw,
@@ -14,11 +16,14 @@ import {
   Webhook,
   X,
 } from "lucide-react";
+import type { AuthUser } from "./AuthScreen";
 import type { HealthStatus, NavView } from "./types";
 
 interface AppShellProps {
   activeView: NavView;
   onSelectView: (view: NavView) => void;
+  user: AuthUser;
+  onLogout: () => void;
   health: HealthStatus;
   pendingHitlCount: number;
   loadingDb: boolean;
@@ -38,6 +43,7 @@ const NAV_ITEMS: Array<{
   { id: "knowledge", label: "Knowledge RAG", shortLabel: "RAG", icon: BookOpen },
   { id: "automations", label: "Automations", shortLabel: "n8n", icon: Webhook },
   { id: "analytics", label: "Analytics & Calls", shortLabel: "Calls", icon: BarChart3 },
+  { id: "docs", label: "Docs & API", shortLabel: "Docs", icon: FileCode2 },
 ];
 
 const VIEW_META: Record<NavView, { title: string; subtitle: string }> = {
@@ -65,11 +71,17 @@ const VIEW_META: Record<NavView, { title: string; subtitle: string }> = {
     title: "Analytics, Calls & Memory",
     subtitle: "Latency, cost tracking, LangGraph traces & returning patients",
   },
+  docs: {
+    title: "Docs, Swagger & MCP",
+    subtitle: "Full API reference, MCP JSON-RPC 2.0, voice tools & n8n webhooks",
+  },
 };
 
 export function AppShell({
   activeView,
   onSelectView,
+  user,
+  onLogout,
   health,
   pendingHitlCount,
   loadingDb,
@@ -147,15 +159,31 @@ export function AppShell({
 
       {/* Sidebar Footer */}
       <div className="space-y-3 pt-4 border-t border-white/[0.07]">
-        <div className="px-3 py-2.5 rounded-xl bg-white/[0.03] border border-white/[0.06] space-y-1.5 text-[11px]">
+        {/* User Profile & Logout */}
+        <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-white/[0.03] border border-white/[0.06]">
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-white truncate">
+              {user.full_name || "Account"}
+            </p>
+            <p className="text-[10px] text-slate-400 truncate">{user.email}</p>
+          </div>
+          <button
+            onClick={onLogout}
+            title="Sign out"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-300 hover:bg-rose-500/10 transition cursor-pointer shrink-0"
+            aria-label="Sign out"
+          >
+            <LogOut className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="px-3 py-2 rounded-xl bg-white/[0.02] border border-white/[0.05] space-y-1 text-[11px]">
           <div className="flex items-center justify-between">
             <span className="text-slate-400">API Status</span>
             <span className="inline-flex items-center gap-1.5 font-medium text-slate-200">
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
-                  health.status === "healthy"
-                    ? "bg-emerald-400"
-                    : "bg-rose-400"
+                  health.status === "healthy" ? "bg-emerald-400" : "bg-rose-400"
                 }`}
               />
               {health.status === "healthy" ? "Online" : health.status}
@@ -184,7 +212,7 @@ export function AppShell({
             rel="noreferrer"
             className="flex items-center justify-center gap-1 py-2 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-indigo-300 border border-white/[0.06] transition"
           >
-            Docs <ExternalLink className="w-3 h-3" />
+            Swagger <ExternalLink className="w-3 h-3" />
           </a>
         </div>
       </div>
@@ -258,7 +286,7 @@ export function AppShell({
       {/* Mobile Bottom Quick Nav */}
       <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-white/[0.08] bg-[#0a0f1c]/95 backdrop-blur-xl px-2 py-1.5">
         <div className="grid grid-cols-5 gap-1">
-          {NAV_ITEMS.filter((n) => n.id !== "analytics").map((item) => {
+          {NAV_ITEMS.filter((n) => n.id !== "analytics" && n.id !== "docs").map((item) => {
             const Icon = item.icon;
             const active = activeView === item.id;
             const showBadge = item.id === "hitl" && pendingHitlCount > 0;

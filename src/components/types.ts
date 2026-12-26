@@ -4,7 +4,8 @@ export type NavView =
   | "hitl"
   | "knowledge"
   | "automations"
-  | "analytics";
+  | "analytics"
+  | "docs";
 
 export interface Doctor {
   id: number;

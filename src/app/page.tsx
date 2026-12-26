@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { CheckCircle2 } from "lucide-react";
+import { CheckCircle2, Loader2 } from "lucide-react";
 import {
   GeminiLiveVoiceClient,
   type ToolActivity,
@@ -9,12 +9,14 @@ import {
   type VoiceState,
 } from "@/lib/live-client";
 import { AppShell } from "@/components/AppShell";
+import { AuthScreen, type AuthUser } from "@/components/AuthScreen";
 import { VoiceStudioView } from "@/components/VoiceStudioView";
 import { AppointmentsView } from "@/components/AppointmentsView";
 import { HitlView } from "@/components/HitlView";
 import { KnowledgeView } from "@/components/KnowledgeView";
 import { AutomationsView } from "@/components/AutomationsView";
 import { AnalyticsView } from "@/components/AnalyticsView";
+import { DocsView } from "@/components/DocsView";
 import type {
   Analytics,
   Appointment,
@@ -34,6 +36,8 @@ export default function HomePage() {
   const clientRef = useRef<GeminiLiveVoiceClient | null>(null);
   const endCallRef = useRef<() => void>(() => {});
 
+  const [authChecking, setAuthChecking] = useState(true);
+  const [user, setUser] = useState<AuthUser | null>(null);
   const [activeView, setActiveView] = useState<NavView>("voice");
   const [voiceState, setVoiceState] = useState<VoiceState>("idle");
   const [muted, setMuted] = useState(false);
@@ -117,8 +121,39 @@ export default function HomePage() {
       .then((r) => r.json())
       .then((data) => setHealth(data))
       .catch(() => setHealth({ status: "offline" }));
-    loadClinicData();
-  }, [loadClinicData]);
+
+    fetch("/api/py/auth/me")
+      .then((r) => r.json())
+      .then((data) => {
+        if (data?.authenticated && data?.user) {
+          setUser(data.user);
+        }
+      })
+      .catch(() => {})
+      .finally(() => setAuthChecking(false));
+  }, []);
+
+  useEffect(() => {
+    if (user) {
+      loadClinicData();
+    }
+  }, [user, loadClinicData]);
+
+  const handleLogout = async () => {
+    clientRef.current?.disconnect();
+    clientRef.current = null;
+    await fetch("/api/py/auth/logout", { method: "POST" }).catch(() => {});
+    setUser(null);
+    setAppointments([]);
+    setCalls([]);
+    setKbDocs([]);
+    setMemories([]);
+    setWhEvents([]);
+    setTranscripts([]);
+    setTools([]);
+    setAnalytics(null);
+    setVoiceState("idle");
+  };
 
   const handleEndCall = useCallback(async () => {
     const client = clientRef.current;
@@ -275,10 +310,25 @@ export default function HomePage() {
     (c) => c.review_status === "PENDING"
   ).length;
 
+  if (authChecking) {
+    return (
+      <div className="min-h-screen bg-[#070b14] text-slate-400 flex items-center justify-center gap-2 text-xs">
+        <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
+        Loading MediFlow AI...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthScreen onAuthenticated={(u) => setUser(u)} />;
+  }
+
   return (
     <AppShell
       activeView={activeView}
       onSelectView={setActiveView}
+      user={user}
+      onLogout={handleLogout}
       health={health}
       pendingHitlCount={pendingHitlCount}
       loadingDb={loadingDb}
@@ -365,6 +415,8 @@ export default function HomePage() {
           onReprocessCall={handleReprocessCall}
         />
       )}
+
+      {activeView === "docs" && <DocsView />}
     </AppShell>
   );
 }
