@@ -403,7 +403,11 @@ BOOKING RULES:
 - Confirm the patient's name, doctor, date, and time clearly before finalizing.
 - Convert relative dates like "tomorrow" or "Monday" into YYYY-MM-DD format based on today ({today_iso}).
 - After booking, read back the confirmation ID and appointment details clearly.
-- Clinic hours: Morning 09:00–12:00, Afternoon 14:00–17:00."""
+- Clinic hours: Morning 09:00–12:00, Afternoon 14:00–17:00.
+- Always format spoken times cleanly in standard colon notation like "9:00 AM", "11:30 AM", "2:00 PM", and "4:30 PM".
+
+ENDING THE CALL:
+- When the caller says goodbye, "thank you", "that's all", or clearly finishes the conversation, give a brief warm farewell and call the end_call tool to hang up automatically."""
 
 
 VOICE_TOOL_DECLARATIONS = [
@@ -512,6 +516,17 @@ VOICE_TOOL_DECLARATIONS = [
                         "preferences_note": {"type": "STRING", "description": "Allergies, accessibility, or timing preference."},
                     },
                     "required": ["patient_phone"],
+                },
+            },
+            {
+                "name": "end_call",
+                "description": "Gracefully end and disconnect the live voice call once the conversation is complete and you have said goodbye.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "reason": {"type": "STRING", "description": "Brief reason for ending the call (e.g. 'booking complete', 'caller thanked and said goodbye')."},
+                    },
+                    "required": ["reason"],
                 },
             },
         ]

@@ -215,6 +215,10 @@ export default function HomePage() {
       onAudioLevel: (lvl) => setAudioLevel(lvl),
       onEmergency: (summary) => setEmergencyMsg(summary),
       onAppointmentChanged: () => loadClinicData(),
+      onAutoEndCall: (reason) => {
+        endCallRef.current();
+        flashNotice(`Maya ended the call automatically (${reason}).`);
+      },
       onError: (msg) => setErrorMsg(msg),
     });
 

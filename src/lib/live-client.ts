@@ -28,7 +28,18 @@ interface LiveClientCallbacks {
   onAudioLevel: (level: number) => void;
   onEmergency: (summary: string) => void;
   onAppointmentChanged: () => void;
+  onAutoEndCall?: (reason: string) => void;
   onError: (message: string) => void;
+}
+
+/**
+ * Normalizes Gemini Live transcript times like "9 00 AM" / "4 30 PM" -> "9:00 AM" / "4:30 PM".
+ */
+function formatTranscriptText(text: string): string {
+  return text.replace(
+    /\b([1-9]|1[0-2])\s+([0-5]\d)\s*(AM|PM|am|pm)\b/g,
+    (_, hr: string, min: string, period: string) => `${hr}:${min} ${period.toUpperCase()}`
+  );
 }
 
 function nowLabel(): string {
@@ -113,6 +124,8 @@ export class GeminiLiveVoiceClient {
   private lastAppointmentId: number | null = null;
   private setupLatencyMs = 0;
   private toolCallsCount = 0;
+  private pendingEndCallReason: string | null = null;
+  private endCallTimer: ReturnType<typeof setTimeout> | null = null;
   private fullTranscript: string[] = [];
   private assistantDraft = "";
   private userDraft = "";
@@ -157,6 +170,11 @@ export class GeminiLiveVoiceClient {
     this.lastAppointmentId = null;
     this.setupLatencyMs = 0;
     this.toolCallsCount = 0;
+    this.pendingEndCallReason = null;
+    if (this.endCallTimer) {
+      clearTimeout(this.endCallTimer);
+      this.endCallTimer = null;
+    }
     this.fullTranscript = [];
     this.assistantDraft = "";
     this.userDraft = "";
@@ -391,7 +409,8 @@ export class GeminiLiveVoiceClient {
     };
   }
 
-  private commitTranscript(role: "user" | "assistant", text: string) {
+  private commitTranscript(role: "user" | "assistant", rawText: string) {
+    const text = formatTranscriptText(rawText);
     this.fullTranscript.push(`${role === "user" ? "Caller" : "Maya"}: ${text}`);
     this.callbacks.onTranscript({
       id: `${role}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -399,6 +418,15 @@ export class GeminiLiveVoiceClient {
       text,
       timestamp: nowLabel(),
     });
+  }
+
+  private scheduleAutoEndCall(reason: string, delayMs = 700) {
+    if (this.endCallTimer) return;
+    this.endCallTimer = setTimeout(() => {
+      this.endCallTimer = null;
+      this.pendingEndCallReason = null;
+      this.callbacks.onAutoEndCall?.(reason);
+    }, delayMs);
   }
 
   private sendPcmChunk(pcmBuffer: ArrayBuffer) {
@@ -489,8 +517,14 @@ export class GeminiLiveVoiceClient {
     this.activeSources.add(src);
     src.onended = () => {
       this.activeSources.delete(src);
-      if (this.activeSources.size === 0 && this.ws?.readyState === WebSocket.OPEN) {
-        this.callbacks.onStateChange("listening");
+      if (this.activeSources.size === 0) {
+        if (this.pendingEndCallReason) {
+          this.scheduleAutoEndCall(this.pendingEndCallReason, 650);
+          return;
+        }
+        if (this.ws?.readyState === WebSocket.OPEN) {
+          this.callbacks.onStateChange("listening");
+        }
       }
     };
   }
@@ -660,12 +694,38 @@ export class GeminiLiveVoiceClient {
         };
       }
 
+      case "end_call": {
+        const reason = String(args.reason || "Conversation complete");
+        this.pendingEndCallReason = reason;
+        // If no audio is currently queued, disconnect shortly; otherwise wait for goodbye audio to finish.
+        if (this.activeSources.size === 0) {
+          this.scheduleAutoEndCall(reason, 2200);
+        } else {
+          // Safety fallback in case turn finishes unusually late
+          setTimeout(() => {
+            if (this.pendingEndCallReason) {
+              this.scheduleAutoEndCall(this.pendingEndCallReason, 0);
+            }
+          }, 5000);
+        }
+        return {
+          ending: true,
+          instruction:
+            "Call disconnect scheduled. Speak a brief warm goodbye if you have not already.",
+        };
+      }
+
       default:
         throw new Error(`Unknown tool: ${name}`);
     }
   }
 
   disconnect(): void {
+    if (this.endCallTimer) {
+      clearTimeout(this.endCallTimer);
+      this.endCallTimer = null;
+    }
+    this.pendingEndCallReason = null;
     this.flushAudioQueue();
     if (this.ws) {
       try {
