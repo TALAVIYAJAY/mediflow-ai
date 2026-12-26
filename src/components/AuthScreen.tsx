@@ -127,7 +127,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
                   required
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
-                  placeholder="Dr. Jay Talaviya"
+                  placeholder="Enter your full name"
                   className="w-full pl-10 pr-3.5 py-2.5 rounded-xl bg-black/30 border border-white/[0.09] text-sm text-white placeholder-slate-500 focus:outline-none focus:border-indigo-400 transition"
                 />
               </div>
