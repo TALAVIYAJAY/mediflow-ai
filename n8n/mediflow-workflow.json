@@ -1,0 +1,143 @@
+{
+  "name": "MediFlow AI — Clinical Voice Events Router",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "mediflow-events",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "MediFlow Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 320]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "typeValidation": "strict" },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.body.event }}",
+                    "rightValue": "emergency.detected",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Emergency"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "typeValidation": "strict" },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.body.event }}",
+                    "rightValue": "appointment.booked",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Booking"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "typeValidation": "strict" },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.body.event }}",
+                    "rightValue": "appointment.cancelled",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Cancellation"
+            }
+          ]
+        },
+        "options": { "fallbackOutput": "extra" }
+      },
+      "id": "event-router",
+      "name": "Route Event Type",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [480, 320]
+    },
+    {
+      "parameters": {
+        "channel": "#clinical-emergencies",
+        "text": "=🚨 *MEDIFLOW EMERGENCY ALERT*\nCall ID: {{ $json.body.data.call_id }}\nUrgency: {{ $json.body.data.urgency }}\nSummary: {{ $json.body.data.summary }}\nAction: {{ $json.body.data.followup_message }}",
+        "otherOptions": {}
+      },
+      "id": "slack-emergency",
+      "name": "Slack Emergency Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [780, 140]
+    },
+    {
+      "parameters": {
+        "fromEmail": "care@mediflow.example",
+        "toEmail": "patient@mediflow.example",
+        "subject": "=Appointment Confirmed (#{{ $json.body.data.id }}) — MediFlow Clinic",
+        "text": "=Hi {{ $json.body.data.patient_name }},\n\nYour appointment with {{ $json.body.data.doctor_name }} ({{ $json.body.data.specialty }}) is confirmed for {{ $json.body.data.appointment_date }} at {{ $json.body.data.time_slot }}.\n\nPlease arrive 10 minutes early with a valid photo ID."
+      },
+      "id": "email-confirmation",
+      "name": "Send Booking Confirmation",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [780, 300]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": { "__rl": true, "value": "YOUR_GOOGLE_SHEET_ID", "mode": "id" },
+        "sheetName": { "__rl": true, "value": "Sheet1", "mode": "name" },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "timestamp": "={{ $json.body.timestamp }}",
+            "event": "={{ $json.body.event }}",
+            "details": "={{ JSON.stringify($json.body.data) }}"
+          }
+        }
+      },
+      "id": "crm-sheet-log",
+      "name": "Log to Clinic CRM Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [780, 480]
+    }
+  ],
+  "connections": {
+    "MediFlow Webhook Trigger": {
+      "main": [[{ "node": "Route Event Type", "type": "main", "index": 0 }]]
+    },
+    "Route Event Type": {
+      "main": [
+        [{ "node": "Slack Emergency Alert", "type": "main", "index": 0 }],
+        [
+          { "node": "Send Booking Confirmation", "type": "main", "index": 0 },
+          { "node": "Log to Clinic CRM Sheet", "type": "main", "index": 0 }
+        ],
+        [{ "node": "Log to Clinic CRM Sheet", "type": "main", "index": 0 }],
+        [{ "node": "Log to Clinic CRM Sheet", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" },
+  "meta": {
+    "description": "Import this workflow into free self-hosted n8n (`npx n8n`), copy the Webhook URL, and paste it into MediFlow AI → Automations tab."
+  }
+}

@@ -111,6 +111,8 @@ export class GeminiLiveVoiceClient {
   private startedAt = 0;
   private isEmergency = false;
   private lastAppointmentId: number | null = null;
+  private setupLatencyMs = 0;
+  private toolCallsCount = 0;
   private fullTranscript: string[] = [];
   private assistantDraft = "";
   private userDraft = "";
@@ -132,6 +134,14 @@ export class GeminiLiveVoiceClient {
     return this.lastAppointmentId;
   }
 
+  getSetupLatencyMs(): number {
+    return this.setupLatencyMs;
+  }
+
+  getToolCallsCount(): number {
+    return this.toolCallsCount;
+  }
+
   getCallDurationSec(): number {
     if (!this.startedAt) return 0;
     return Math.max(1, Math.round((Date.now() - this.startedAt) / 1000));
@@ -145,6 +155,8 @@ export class GeminiLiveVoiceClient {
     this.callbacks.onStateChange("connecting");
     this.isEmergency = false;
     this.lastAppointmentId = null;
+    this.setupLatencyMs = 0;
+    this.toolCallsCount = 0;
     this.fullTranscript = [];
     this.assistantDraft = "";
     this.userDraft = "";
@@ -262,6 +274,7 @@ export class GeminiLiveVoiceClient {
 
         if (msg.setupComplete) {
           const setupMs = Math.round(performance.now() - connectStart);
+          this.setupLatencyMs = setupMs;
           this.startedAt = Date.now();
           this.callbacks.onStateChange("listening");
           this.callbacks.onTranscript({
@@ -512,6 +525,7 @@ export class GeminiLiveVoiceClient {
     for (const fc of functionCalls) {
       const args = fc.args || {};
       const activityId = `tool-${Date.now()}-${fc.name}`;
+      this.toolCallsCount += 1;
 
       this.callbacks.onToolActivity({
         id: activityId,
@@ -558,6 +572,14 @@ export class GeminiLiveVoiceClient {
     args: Record<string, unknown>
   ): Promise<Record<string, unknown>> {
     switch (name) {
+      case "search_clinic_kb": {
+        const query = encodeURIComponent(String(args.query ?? ""));
+        const res = await fetch(`/api/py/knowledge/search?query=${query}&top_k=3`);
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.detail || json.error || "Failed to search clinic KB");
+        return json;
+      }
+
       case "list_doctors": {
         const res = await fetch("/api/py/doctors");
         const json = await res.json();

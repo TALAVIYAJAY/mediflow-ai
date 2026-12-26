@@ -1,15 +1,33 @@
 import os
+import secrets
+import sys
+import time
+from collections import defaultdict, deque
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Any, Deque, Dict, Optional
+
+# Ensure sibling modules (rag.py, webhooks.py, workflow.py) import cleanly on Vercel & locally
+_API_DIR = os.path.dirname(os.path.abspath(__file__))
+if _API_DIR not in sys.path:
+    sys.path.insert(0, _API_DIR)
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from google import genai
 from pydantic import BaseModel, Field
 import psycopg
 from psycopg.rows import dict_row
+
+from rag import (
+    SEED_KNOWLEDGE_DOCS,
+    cosine_similarity,
+    embed_text,
+    vector_to_pg_literal,
+)
+from webhooks import dispatch_webhook_sync
+from workflow import HAS_LANGGRAPH, run_post_call_workflow
 
 # Load .env.local when running locally (Vercel injects env vars directly)
 load_dotenv(".env.local")
@@ -31,11 +49,21 @@ CLINIC_TIME_SLOTS = [
 ]
 
 DEFAULT_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-4-live")
+TOKEN_RATE_LIMIT_PER_HOUR = int(os.getenv("TOKEN_RATE_LIMIT_PER_HOUR", "15"))
+
+# Estimated Gemini Live audio session cost ($/minute approximation for observability strip)
+EST_COST_PER_MIN_USD = 0.015
+
+# Lightweight in-memory sliding-window rate limiter for /api/py/token
+_token_hits: Dict[str, Deque[float]] = defaultdict(deque)
 
 app = FastAPI(
-    title="MediFlow AI — Voice Receptionist API",
-    description="FastAPI backend powering Gemini Live API ephemeral tokens and Neon Postgres scheduling.",
-    version="1.0.0",
+    title="MediFlow AI — Voice AI & Automation Platform",
+    description=(
+        "FastAPI backend powering Gemini Live API ephemeral tokens, Neon pgvector RAG, "
+        "LangGraph post-call safety/HITL workflows, and HMAC-signed webhooks for n8n."
+    ),
+    version="2.0.0",
     docs_url="/api/py/docs",
     openapi_url="/api/py/openapi.json",
 )
@@ -49,6 +77,7 @@ app.add_middleware(
 )
 
 _db_initialized = False
+_pgvector_enabled = False
 
 
 def get_database_url() -> str:
@@ -73,14 +102,39 @@ def get_conn():
         yield conn
 
 
+def _check_rate_limit(client_ip: str) -> None:
+    now = time.time()
+    window = 3600.0
+    dq = _token_hits[client_ip]
+    while dq and now - dq[0] > window:
+        dq.popleft()
+    if len(dq) >= TOKEN_RATE_LIMIT_PER_HOUR:
+        retry_after = int(window - (now - dq[0])) + 1
+        raise HTTPException(
+            status_code=429,
+            detail=f"Rate limit reached ({TOKEN_RATE_LIMIT_PER_HOUR} demo calls/hour). Try again in {retry_after}s.",
+        )
+    dq.append(now)
+
+
 def ensure_db() -> None:
-    """Idempotently creates tables and seeds clinic doctors on first DB access."""
-    global _db_initialized
+    """Idempotently creates/migrates all tables and seeds doctors + clinic KB on first DB access."""
+    global _db_initialized, _pgvector_enabled
     if _db_initialized:
         return
 
     with get_conn() as conn:
         with conn.cursor() as cur:
+            # 1. Try enabling pgvector extension (supported natively on Neon)
+            try:
+                cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+                conn.commit()
+                _pgvector_enabled = True
+            except Exception:
+                conn.rollback()
+                _pgvector_enabled = False
+
+            # 2. Core tables
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS doctors (
@@ -120,9 +174,82 @@ def ensure_db() -> None:
                 );
                 """
             )
+
+            # Safe additive migrations for LangGraph HITL & observability fields
+            for alter_sql in (
+                "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS intent TEXT DEFAULT 'GENERAL_INQUIRY';",
+                "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS urgency TEXT DEFAULT 'LOW';",
+                "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS confidence REAL DEFAULT 0.85;",
+                "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS needs_review BOOLEAN DEFAULT FALSE;",
+                "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS review_status TEXT DEFAULT 'AUTO_RESOLVED';",
+                "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS followup_message TEXT DEFAULT '';",
+                "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS setup_latency_ms INTEGER DEFAULT 0;",
+                "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS tool_calls_count INTEGER DEFAULT 0;",
+                "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS est_cost_usd REAL DEFAULT 0;",
+                "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS workflow_engine TEXT DEFAULT 'langgraph';",
+                "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS staff_note TEXT DEFAULT '';",
+            ):
+                cur.execute(alter_sql)
+
+            # 3. Knowledge base table (pgvector if available, else JSON float array fallback)
+            if _pgvector_enabled:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS clinic_knowledge (
+                        id SERIAL PRIMARY KEY,
+                        title TEXT NOT NULL UNIQUE,
+                        category TEXT NOT NULL DEFAULT 'General',
+                        content TEXT NOT NULL,
+                        embedding vector(768),
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    """
+                )
+            else:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS clinic_knowledge (
+                        id SERIAL PRIMARY KEY,
+                        title TEXT NOT NULL UNIQUE,
+                        category TEXT NOT NULL DEFAULT 'General',
+                        content TEXT NOT NULL,
+                        embedding JSONB,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    """
+                )
+
+            # 4. Webhooks tables
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS webhook_settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    target_url TEXT NOT NULL DEFAULT '',
+                    signing_secret TEXT NOT NULL DEFAULT '',
+                    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS webhook_events (
+                    id SERIAL PRIMARY KEY,
+                    event_type TEXT NOT NULL,
+                    target_url TEXT NOT NULL,
+                    payload JSONB NOT NULL,
+                    http_status INTEGER NOT NULL DEFAULT 0,
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    success BOOLEAN NOT NULL DEFAULT FALSE,
+                    error_message TEXT NOT NULL DEFAULT '',
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+                """
+            )
+
+            # Seed doctors if empty
             cur.execute("SELECT COUNT(*)::int AS cnt FROM doctors;")
-            row = cur.fetchone()
-            if row and row["cnt"] == 0:
+            if (cur.fetchone() or {}).get("cnt", 0) == 0:
                 cur.execute(
                     """
                     INSERT INTO doctors (name, specialty, available_days, slot_duration_min)
@@ -135,8 +262,91 @@ def ensure_db() -> None:
                     ON CONFLICT (name) DO NOTHING;
                     """
                 )
+
+            # Seed webhook settings row if empty
+            cur.execute("SELECT COUNT(*)::int AS cnt FROM webhook_settings WHERE id = 1;")
+            if (cur.fetchone() or {}).get("cnt", 0) == 0:
+                default_secret = "whsec_" + secrets.token_hex(12)
+                cur.execute(
+                    """
+                    INSERT INTO webhook_settings (id, target_url, signing_secret, enabled)
+                    VALUES (1, '', %s, TRUE)
+                    ON CONFLICT (id) DO NOTHING;
+                    """,
+                    (default_secret,),
+                )
+
+            # Seed clinic knowledge base docs if empty (fast local vectors on cold start)
+            cur.execute("SELECT COUNT(*)::int AS cnt FROM clinic_knowledge;")
+            if (cur.fetchone() or {}).get("cnt", 0) == 0:
+                for doc in SEED_KNOWLEDGE_DOCS:
+                    vec = embed_text(f"{doc['title']} {doc['category']} {doc['content']}", prefer_api=False)
+                    if _pgvector_enabled:
+                        cur.execute(
+                            """
+                            INSERT INTO clinic_knowledge (title, category, content, embedding)
+                            VALUES (%s, %s, %s, %s::vector)
+                            ON CONFLICT (title) DO NOTHING;
+                            """,
+                            (doc["title"], doc["category"], doc["content"], vector_to_pg_literal(vec)),
+                        )
+                    else:
+                        import json as _json
+                        cur.execute(
+                            """
+                            INSERT INTO clinic_knowledge (title, category, content, embedding)
+                            VALUES (%s, %s, %s, %s::jsonb)
+                            ON CONFLICT (title) DO NOTHING;
+                            """,
+                            (doc["title"], doc["category"], doc["content"], _json.dumps(vec)),
+                        )
+
         conn.commit()
     _db_initialized = True
+
+
+def _emit_webhook_event(event_type: str, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Dispatches webhook if configured and enabled, logging delivery outcome to Neon."""
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT target_url, signing_secret, enabled FROM webhook_settings WHERE id = 1;")
+                cfg = cur.fetchone()
+        if not cfg or not cfg.get("enabled") or not (cfg.get("target_url") or "").strip():
+            return None
+
+        result = dispatch_webhook_sync(
+            target_url=cfg["target_url"].strip(),
+            event_type=event_type,
+            data=data,
+            signing_secret=cfg.get("signing_secret") or "mediflow_webhook_secret",
+        )
+
+        import json as _json
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO webhook_events
+                        (event_type, target_url, payload, http_status, latency_ms, success, error_message)
+                    VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s)
+                    RETURNING id, event_type, target_url, http_status, latency_ms, success, error_message, created_at;
+                    """,
+                    (
+                        result["event_type"],
+                        result["target_url"],
+                        _json.dumps(result["payload"], default=str),
+                        result["http_status"],
+                        result["latency_ms"],
+                        result["success"],
+                        result["error_message"],
+                    ),
+                )
+                logged = cur.fetchone()
+            conn.commit()
+        return logged
+    except Exception:
+        return None
 
 
 def build_system_instruction(today_iso: str) -> str:
@@ -146,12 +356,16 @@ Today's date is {today_iso}.
 CORE RESPONSIBILITIES:
 1. Greet callers warmly and briefly (1-2 short sentences — this is a live voice call).
 2. Help patients:
-   - Browse clinic doctors and specialties (use list_doctors)
-   - Check real available appointment slots (use check_available_slots)
-   - Book appointments (use book_appointment — collect patient name, phone number, doctor, date, time slot, and brief reason)
-   - Look up existing appointments (use get_appointments)
-   - Cancel existing appointments (use cancel_appointment)
+   - Answer clinic FAQs, fees, cashless insurance, parking, hours, or test prep using search_clinic_kb
+   - Browse clinic doctors and specialties using list_doctors
+   - Check real available appointment slots using check_available_slots
+   - Book appointments using book_appointment (collect patient name, phone number, doctor, date, time slot, and brief reason)
+   - Look up existing appointments using get_appointments
+   - Cancel existing appointments using cancel_appointment
 3. Always speak naturally and concisely. Never read raw JSON or markdown formatting out loud.
+
+GROUNDING RULE:
+- Whenever a caller asks about fees, insurance partners, cashless claims, lab/ECG preparation, parking, address, cancellation rules, or clinic hours, ALWAYS call search_clinic_kb first and answer accurately from the retrieved clinic document. Do not guess policies.
 
 CLINICAL SAFETY GUARDRAIL (HIGHEST PRIORITY):
 - If the caller mentions ANY life-threatening emergency symptoms — such as chest pain, heart attack, pressure radiating to arm/jaw, difficulty breathing, stroke signs (facial droop, slurred speech, sudden numbness), severe bleeding, loss of consciousness, or suicidal crisis:
@@ -172,6 +386,20 @@ VOICE_TOOL_DECLARATIONS = [
     {
         "functionDeclarations": [
             {
+                "name": "search_clinic_kb",
+                "description": "Search MediFlow Clinic's pgvector knowledge base for insurance partners, fees, hours, parking, cancellation policies, and ECG/lab test preparation instructions.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "query": {
+                            "type": "STRING",
+                            "description": "The caller's question or topic, e.g. 'Star Health cashless insurance' or 'ECG preparation'.",
+                        },
+                    },
+                    "required": ["query"],
+                },
+            },
+            {
                 "name": "list_doctors",
                 "description": "List all available doctors at MediFlow Clinic with their specialty and working days.",
                 "parameters": {"type": "OBJECT", "properties": {}},
@@ -182,14 +410,8 @@ VOICE_TOOL_DECLARATIONS = [
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
-                        "doctor_id": {
-                            "type": "INTEGER",
-                            "description": "Numeric ID of the doctor from list_doctors.",
-                        },
-                        "date": {
-                            "type": "STRING",
-                            "description": "Appointment date in YYYY-MM-DD format.",
-                        },
+                        "doctor_id": {"type": "INTEGER", "description": "Numeric ID of the doctor from list_doctors."},
+                        "date": {"type": "STRING", "description": "Appointment date in YYYY-MM-DD format."},
                     },
                     "required": ["doctor_id", "date"],
                 },
@@ -248,6 +470,9 @@ VOICE_TOOL_DECLARATIONS = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# Pydantic Schemas
+# ---------------------------------------------------------------------------
 class CreateAppointmentRequest(BaseModel):
     patient_name: str = Field(..., min_length=2, max_length=120)
     patient_phone: str = Field(..., min_length=5, max_length=30)
@@ -263,14 +488,39 @@ class CreateCallLogRequest(BaseModel):
     summary: str = Field(default="", max_length=500)
     is_emergency: bool = Field(default=False)
     appointment_id: Optional[int] = Field(default=None, gt=0)
+    setup_latency_ms: int = Field(default=0, ge=0)
+    tool_calls_count: int = Field(default=0, ge=0)
 
 
+class ResolveCallRequest(BaseModel):
+    review_status: str = Field(default="RESOLVED", pattern=r"^(RESOLVED|ESCALATED|PENDING)$")
+    staff_note: str = Field(default="", max_length=400)
+
+
+class CreateKnowledgeRequest(BaseModel):
+    title: str = Field(..., min_length=3, max_length=160)
+    category: str = Field(default="General", min_length=2, max_length=60)
+    content: str = Field(..., min_length=10, max_length=2000)
+
+
+class WebhookSettingsRequest(BaseModel):
+    target_url: str = Field(default="", max_length=500)
+    signing_secret: str = Field(default="", max_length=120)
+    enabled: bool = Field(default=True)
+
+
+# ---------------------------------------------------------------------------
+# Core & Voice Token Routes
+# ---------------------------------------------------------------------------
 @app.get("/api/py/health")
 def health_check():
     return {
         "status": "healthy",
+        "version": "2.0.0",
         "backend": "FastAPI on Vercel",
         "live_model": DEFAULT_LIVE_MODEL,
+        "langgraph_enabled": HAS_LANGGRAPH,
+        "pgvector_enabled": _pgvector_enabled,
         "has_gemini_key": bool(os.getenv("GEMINI_API_KEY")),
         "has_database_url": bool(
             os.getenv("DATABASE_URL")
@@ -282,7 +532,13 @@ def health_check():
 
 
 @app.post("/api/py/token")
-def create_live_token():
+def create_live_token(request: Request):
+    client_ip = (
+        request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        or (request.client.host if request.client else "unknown")
+    )
+    _check_rate_limit(client_ip)
+
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise HTTPException(
@@ -316,6 +572,135 @@ def create_live_token():
         raise HTTPException(status_code=502, detail=f"Could not create Live API token: {exc}")
 
 
+# ---------------------------------------------------------------------------
+# Phase 1: pgvector Clinic Knowledge Base (RAG)
+# ---------------------------------------------------------------------------
+@app.get("/api/py/knowledge")
+def list_knowledge():
+    ensure_db()
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, title, category, content, created_at
+                FROM clinic_knowledge
+                ORDER BY category ASC, id ASC;
+                """
+            )
+            docs = cur.fetchall()
+    return {"docs": docs, "pgvector_enabled": _pgvector_enabled}
+
+
+@app.post("/api/py/knowledge", status_code=201)
+def add_knowledge_doc(payload: CreateKnowledgeRequest):
+    ensure_db()
+    vec = embed_text(f"{payload.title} {payload.category} {payload.content}", prefer_api=False)
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            if _pgvector_enabled:
+                cur.execute(
+                    """
+                    INSERT INTO clinic_knowledge (title, category, content, embedding)
+                    VALUES (%s, %s, %s, %s::vector)
+                    ON CONFLICT (title) DO UPDATE
+                      SET category = EXCLUDED.category,
+                          content = EXCLUDED.content,
+                          embedding = EXCLUDED.embedding
+                    RETURNING id, title, category, content, created_at;
+                    """,
+                    (payload.title.strip(), payload.category.strip(), payload.content.strip(), vector_to_pg_literal(vec)),
+                )
+            else:
+                import json as _json
+                cur.execute(
+                    """
+                    INSERT INTO clinic_knowledge (title, category, content, embedding)
+                    VALUES (%s, %s, %s, %s::jsonb)
+                    ON CONFLICT (title) DO UPDATE
+                      SET category = EXCLUDED.category,
+                          content = EXCLUDED.content,
+                          embedding = EXCLUDED.embedding
+                    RETURNING id, title, category, content, created_at;
+                    """,
+                    (payload.title.strip(), payload.category.strip(), payload.content.strip(), _json.dumps(vec)),
+                )
+            doc = cur.fetchone()
+        conn.commit()
+    return {"doc": doc}
+
+
+@app.delete("/api/py/knowledge/{doc_id}")
+def delete_knowledge_doc(doc_id: int):
+    ensure_db()
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM clinic_knowledge WHERE id = %s RETURNING id;", (doc_id,))
+            deleted = cur.fetchone()
+        conn.commit()
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Knowledge document #{doc_id} not found.")
+    return {"deleted_id": deleted["id"]}
+
+
+@app.get("/api/py/knowledge/search")
+def search_knowledge(
+    query: str = Query(..., min_length=2),
+    top_k: int = Query(default=3, ge=1, le=10),
+):
+    ensure_db()
+    q_vec = embed_text(query, prefer_api=False)
+    start = time.perf_counter()
+
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            if _pgvector_enabled:
+                vec_lit = vector_to_pg_literal(q_vec)
+                cur.execute(
+                    """
+                    SELECT
+                        id,
+                        title,
+                        category,
+                        content,
+                        ROUND((1 - (embedding <=> %s::vector))::numeric, 4)::float AS similarity_score
+                    FROM clinic_knowledge
+                    ORDER BY embedding <=> %s::vector
+                    LIMIT %s;
+                    """,
+                    (vec_lit, vec_lit, top_k),
+                )
+                results = cur.fetchall()
+            else:
+                cur.execute("SELECT id, title, category, content, embedding FROM clinic_knowledge;")
+                rows = cur.fetchall()
+                scored = []
+                for r in rows:
+                    emb = r.get("embedding") or []
+                    score = cosine_similarity(q_vec, emb) if emb else 0.0
+                    scored.append(
+                        {
+                            "id": r["id"],
+                            "title": r["title"],
+                            "category": r["category"],
+                            "content": r["content"],
+                            "similarity_score": round(score, 4),
+                        }
+                    )
+                scored.sort(key=lambda x: x["similarity_score"], reverse=True)
+                results = scored[:top_k]
+
+    latency_ms = int((time.perf_counter() - start) * 1000)
+    return {
+        "query": query,
+        "engine": "neon-pgvector" if _pgvector_enabled else "python-cosine",
+        "latency_ms": latency_ms,
+        "results": results,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Doctors, Slots & Appointments Routes
+# ---------------------------------------------------------------------------
 @app.get("/api/py/doctors")
 def list_doctors():
     ensure_db()
@@ -378,17 +763,10 @@ def list_appointments(query: Optional[str] = Query(default=None)):
                 cur.execute(
                     """
                     SELECT
-                        a.id,
-                        a.patient_name,
-                        a.patient_phone,
-                        a.doctor_id,
-                        d.name AS doctor_name,
-                        d.specialty,
+                        a.id, a.patient_name, a.patient_phone, a.doctor_id,
+                        d.name AS doctor_name, d.specialty,
                         TO_CHAR(a.appointment_date, 'YYYY-MM-DD') AS appointment_date,
-                        a.time_slot,
-                        a.reason,
-                        a.status,
-                        a.created_at
+                        a.time_slot, a.reason, a.status, a.created_at
                     FROM appointments a
                     JOIN doctors d ON d.id = a.doctor_id
                     WHERE a.patient_name ILIKE %s OR a.patient_phone ILIKE %s
@@ -401,17 +779,10 @@ def list_appointments(query: Optional[str] = Query(default=None)):
                 cur.execute(
                     """
                     SELECT
-                        a.id,
-                        a.patient_name,
-                        a.patient_phone,
-                        a.doctor_id,
-                        d.name AS doctor_name,
-                        d.specialty,
+                        a.id, a.patient_name, a.patient_phone, a.doctor_id,
+                        d.name AS doctor_name, d.specialty,
                         TO_CHAR(a.appointment_date, 'YYYY-MM-DD') AS appointment_date,
-                        a.time_slot,
-                        a.reason,
-                        a.status,
-                        a.created_at
+                        a.time_slot, a.reason, a.status, a.created_at
                     FROM appointments a
                     JOIN doctors d ON d.id = a.doctor_id
                     ORDER BY a.appointment_date ASC, a.time_slot ASC, a.created_at DESC
@@ -462,15 +833,9 @@ def create_appointment(payload: CreateAppointmentRequest):
                 )
                 VALUES (%s, %s, %s, %s, %s, %s, 'CONFIRMED')
                 RETURNING
-                    id,
-                    patient_name,
-                    patient_phone,
-                    doctor_id,
+                    id, patient_name, patient_phone, doctor_id,
                     TO_CHAR(appointment_date, 'YYYY-MM-DD') AS appointment_date,
-                    time_slot,
-                    reason,
-                    status,
-                    created_at;
+                    time_slot, reason, status, created_at;
                 """,
                 (
                     payload.patient_name.strip(),
@@ -484,13 +849,13 @@ def create_appointment(payload: CreateAppointmentRequest):
             appt = cur.fetchone()
         conn.commit()
 
-    return {
-        "appointment": {
-            **appt,
-            "doctor_name": doctor["name"],
-            "specialty": doctor["specialty"],
-        }
+    full_appt = {
+        **appt,
+        "doctor_name": doctor["name"],
+        "specialty": doctor["specialty"],
     }
+    _emit_webhook_event("appointment.booked", full_appt)
+    return {"appointment": full_appt}
 
 
 @app.delete("/api/py/appointments/{appointment_id}")
@@ -504,11 +869,9 @@ def cancel_appointment(appointment_id: int):
                 SET status = 'CANCELLED'
                 WHERE id = %s AND status = 'CONFIRMED'
                 RETURNING
-                    id,
-                    patient_name,
+                    id, patient_name,
                     TO_CHAR(appointment_date, 'YYYY-MM-DD') AS appointment_date,
-                    time_slot,
-                    status;
+                    time_slot, status;
                 """,
                 (appointment_id,),
             )
@@ -520,9 +883,13 @@ def cancel_appointment(appointment_id: int):
             status_code=404,
             detail=f"No active confirmed appointment found with ID {appointment_id}.",
         )
+    _emit_webhook_event("appointment.cancelled", updated)
     return {"cancelled": updated}
 
 
+# ---------------------------------------------------------------------------
+# Phase 3: Calls, LangGraph Post-Call Pipeline & HITL Queue
+# ---------------------------------------------------------------------------
 @app.get("/api/py/calls")
 def list_calls():
     ensure_db()
@@ -530,7 +897,11 @@ def list_calls():
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id, duration_sec, transcript, summary, is_emergency, appointment_id, created_at
+                SELECT
+                    id, duration_sec, transcript, summary, is_emergency, appointment_id,
+                    intent, urgency, confidence, needs_review, review_status,
+                    followup_message, setup_latency_ms, tool_calls_count,
+                    est_cost_usd, workflow_engine, staff_note, created_at
                 FROM call_logs
                 ORDER BY created_at DESC
                 LIMIT 30;
@@ -543,22 +914,292 @@ def list_calls():
 @app.post("/api/py/calls", status_code=201)
 def create_call_log(payload: CreateCallLogRequest):
     ensure_db()
+    est_cost = round((payload.duration_sec / 60.0) * EST_COST_PER_MIN_USD, 5)
+
+    # Run LangGraph post-call analysis immediately so summary, intent, urgency & HITL are persisted
+    wf = run_post_call_workflow(
+        call_id=0,
+        transcript=payload.transcript,
+        is_emergency=payload.is_emergency,
+        appointment_id=payload.appointment_id,
+        duration_sec=payload.duration_sec,
+    )
+
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO call_logs (duration_sec, transcript, summary, is_emergency, appointment_id)
-                VALUES (%s, %s, %s, %s, %s)
-                RETURNING id, duration_sec, transcript, summary, is_emergency, appointment_id, created_at;
+                INSERT INTO call_logs (
+                    duration_sec, transcript, summary, is_emergency, appointment_id,
+                    intent, urgency, confidence, needs_review, review_status,
+                    followup_message, setup_latency_ms, tool_calls_count,
+                    est_cost_usd, workflow_engine
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING
+                    id, duration_sec, transcript, summary, is_emergency, appointment_id,
+                    intent, urgency, confidence, needs_review, review_status,
+                    followup_message, setup_latency_ms, tool_calls_count,
+                    est_cost_usd, workflow_engine, staff_note, created_at;
                 """,
                 (
                     payload.duration_sec,
                     payload.transcript,
-                    payload.summary,
-                    payload.is_emergency,
+                    wf.get("summary") or payload.summary,
+                    bool(wf.get("is_emergency", payload.is_emergency)),
                     payload.appointment_id,
+                    wf.get("intent", "GENERAL_INQUIRY"),
+                    wf.get("urgency", "LOW"),
+                    float(wf.get("confidence", 0.85)),
+                    bool(wf.get("needs_review", False)),
+                    wf.get("review_status", "AUTO_RESOLVED"),
+                    wf.get("followup_message", ""),
+                    payload.setup_latency_ms,
+                    payload.tool_calls_count,
+                    est_cost,
+                    wf.get("engine", "langgraph"),
                 ),
             )
             call = cur.fetchone()
         conn.commit()
-    return {"call": call}
+
+    if call["is_emergency"]:
+        _emit_webhook_event(
+            "emergency.detected",
+            {
+                "call_id": call["id"],
+                "summary": call["summary"],
+                "urgency": call["urgency"],
+                "followup_message": call["followup_message"],
+            },
+        )
+    _emit_webhook_event(
+        "call.processed",
+        {
+            "call_id": call["id"],
+            "intent": call["intent"],
+            "urgency": call["urgency"],
+            "confidence": call["confidence"],
+            "needs_review": call["needs_review"],
+            "summary": call["summary"],
+        },
+    )
+    return {"call": call, "workflow_route": wf.get("route_taken")}
+
+
+@app.post("/api/py/calls/{call_id}/process")
+def reprocess_call_workflow(call_id: int):
+    ensure_db()
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM call_logs WHERE id = %s LIMIT 1;", (call_id,))
+            existing = cur.fetchone()
+            if not existing:
+                raise HTTPException(status_code=404, detail=f"Call #{call_id} not found.")
+
+            wf = run_post_call_workflow(
+                call_id=call_id,
+                transcript=existing.get("transcript") or "",
+                is_emergency=bool(existing.get("is_emergency")),
+                appointment_id=existing.get("appointment_id"),
+                duration_sec=int(existing.get("duration_sec") or 0),
+            )
+
+            cur.execute(
+                """
+                UPDATE call_logs
+                SET summary = %s,
+                    intent = %s,
+                    urgency = %s,
+                    confidence = %s,
+                    needs_review = %s,
+                    review_status = %s,
+                    is_emergency = %s,
+                    followup_message = %s,
+                    workflow_engine = %s
+                WHERE id = %s
+                RETURNING
+                    id, duration_sec, transcript, summary, is_emergency, appointment_id,
+                    intent, urgency, confidence, needs_review, review_status,
+                    followup_message, setup_latency_ms, tool_calls_count,
+                    est_cost_usd, workflow_engine, staff_note, created_at;
+                """,
+                (
+                    wf["summary"],
+                    wf["intent"],
+                    wf["urgency"],
+                    float(wf["confidence"]),
+                    bool(wf["needs_review"]),
+                    wf["review_status"],
+                    bool(wf["is_emergency"]),
+                    wf["followup_message"],
+                    wf.get("engine", "langgraph"),
+                    call_id,
+                ),
+            )
+            updated = cur.fetchone()
+        conn.commit()
+    return {"call": updated, "workflow_route": wf.get("route_taken")}
+
+
+@app.post("/api/py/calls/{call_id}/resolve")
+def resolve_hitl_call(call_id: int, payload: ResolveCallRequest):
+    ensure_db()
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE call_logs
+                SET review_status = %s,
+                    staff_note = %s,
+                    needs_review = CASE WHEN %s = 'RESOLVED' THEN FALSE ELSE TRUE END
+                WHERE id = %s
+                RETURNING
+                    id, summary, urgency, review_status, needs_review, staff_note;
+                """,
+                (payload.review_status, payload.staff_note.strip(), payload.review_status, call_id),
+            )
+            updated = cur.fetchone()
+        conn.commit()
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"Call #{call_id} not found.")
+    return {"call": updated}
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Webhooks & n8n Integration Endpoints
+# ---------------------------------------------------------------------------
+@app.get("/api/py/webhooks/settings")
+def get_webhook_settings():
+    ensure_db()
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT target_url, signing_secret, enabled, updated_at FROM webhook_settings WHERE id = 1;")
+            cfg = cur.fetchone()
+    return {"settings": cfg}
+
+
+@app.put("/api/py/webhooks/settings")
+def update_webhook_settings(payload: WebhookSettingsRequest):
+    url = payload.target_url.strip()
+    if url and not (url.startswith("http://") or url.startswith("https://")):
+        raise HTTPException(status_code=400, detail="Webhook URL must start with http:// or https://")
+
+    ensure_db()
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            secret = payload.signing_secret.strip()
+            if not secret:
+                cur.execute("SELECT signing_secret FROM webhook_settings WHERE id = 1;")
+                row = cur.fetchone()
+                secret = (row or {}).get("signing_secret") or ("whsec_" + secrets.token_hex(12))
+
+            cur.execute(
+                """
+                UPDATE webhook_settings
+                SET target_url = %s, signing_secret = %s, enabled = %s, updated_at = NOW()
+                WHERE id = 1
+                RETURNING target_url, signing_secret, enabled, updated_at;
+                """,
+                (url, secret, payload.enabled),
+            )
+            cfg = cur.fetchone()
+        conn.commit()
+    return {"settings": cfg}
+
+
+@app.post("/api/py/webhooks/test")
+def test_webhook():
+    ensure_db()
+    logged = _emit_webhook_event(
+        "test.ping",
+        {
+            "message": "Hello from MediFlow AI! Your HMAC-signed webhook integration is active.",
+            "verified_by": "FastAPI Webhook Dispatcher",
+        },
+    )
+    if logged is None:
+        raise HTTPException(
+            status_code=400,
+            detail="No enabled webhook URL configured. Save a webhook.site, Slack, or n8n URL first.",
+        )
+    return {"event": logged}
+
+
+@app.get("/api/py/webhooks/events")
+def list_webhook_events():
+    ensure_db()
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, event_type, target_url, payload, http_status, latency_ms, success, error_message, created_at
+                FROM webhook_events
+                ORDER BY created_at DESC
+                LIMIT 25;
+                """
+            )
+            events = cur.fetchall()
+    return {"events": events}
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: Observability & Analytics KPI Endpoint
+# ---------------------------------------------------------------------------
+@app.get("/api/py/analytics")
+def get_analytics():
+    ensure_db()
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*)::int AS total_calls,
+                    COUNT(*) FILTER (WHERE is_emergency = TRUE)::int AS emergency_calls,
+                    COUNT(*) FILTER (WHERE review_status = 'PENDING')::int AS pending_hitl,
+                    COALESCE(AVG(NULLIF(setup_latency_ms, 0)), 0)::int AS avg_setup_latency_ms,
+                    COALESCE(SUM(est_cost_usd), 0)::float AS total_est_cost_usd,
+                    COALESCE(SUM(tool_calls_count), 0)::int AS total_tool_calls
+                FROM call_logs;
+                """
+            )
+            call_stats = cur.fetchone() or {}
+
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE status = 'CONFIRMED')::int AS confirmed_appointments,
+                    COUNT(*) FILTER (WHERE status = 'CANCELLED')::int AS cancelled_appointments
+                FROM appointments;
+                """
+            )
+            appt_stats = cur.fetchone() or {}
+
+            cur.execute("SELECT COUNT(*)::int AS kb_docs FROM clinic_knowledge;")
+            kb_stats = cur.fetchone() or {}
+
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*)::int AS total_webhooks,
+                    COUNT(*) FILTER (WHERE success = TRUE)::int AS successful_webhooks
+                FROM webhook_events;
+                """
+            )
+            wh_stats = cur.fetchone() or {}
+
+    return {
+        "total_calls": call_stats.get("total_calls", 0),
+        "emergency_calls": call_stats.get("emergency_calls", 0),
+        "pending_hitl": call_stats.get("pending_hitl", 0),
+        "avg_setup_latency_ms": call_stats.get("avg_setup_latency_ms", 0),
+        "total_est_cost_usd": round(float(call_stats.get("total_est_cost_usd", 0.0)), 4),
+        "total_tool_calls": call_stats.get("total_tool_calls", 0),
+        "confirmed_appointments": appt_stats.get("confirmed_appointments", 0),
+        "cancelled_appointments": appt_stats.get("cancelled_appointments", 0),
+        "kb_docs": kb_stats.get("kb_docs", 0),
+        "total_webhooks": wh_stats.get("total_webhooks", 0),
+        "successful_webhooks": wh_stats.get("successful_webhooks", 0),
+        "pgvector_enabled": _pgvector_enabled,
+        "langgraph_enabled": HAS_LANGGRAPH,
+    }
