@@ -13,17 +13,21 @@ if _API_DIR not in sys.path:
     sys.path.insert(0, _API_DIR)
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from google import genai
 from pydantic import BaseModel, Field
 import psycopg
 from psycopg.rows import dict_row
 
+from mcp_server import MCP_PROTOCOL_VERSION, MCP_TOOLS, handle_mcp_request
 from rag import (
     SEED_KNOWLEDGE_DOCS,
+    chunk_text,
     cosine_similarity,
     embed_text,
+    extract_text_from_pdf_bytes,
+    hybrid_rrf_rerank,
     vector_to_pg_literal,
 )
 from webhooks import dispatch_webhook_sync
@@ -188,8 +192,26 @@ def ensure_db() -> None:
                 "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS est_cost_usd REAL DEFAULT 0;",
                 "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS workflow_engine TEXT DEFAULT 'langgraph';",
                 "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS staff_note TEXT DEFAULT '';",
+                "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS audit_notes TEXT DEFAULT '';",
+                "ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS agent_trace JSONB DEFAULT '[]'::jsonb;",
             ):
                 cur.execute(alter_sql)
+
+            # 2b. Persistent long-term patient memory
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS patient_memory (
+                    id SERIAL PRIMARY KEY,
+                    patient_phone TEXT NOT NULL UNIQUE,
+                    patient_name TEXT NOT NULL DEFAULT '',
+                    preferred_doctor TEXT NOT NULL DEFAULT '',
+                    preferences_note TEXT NOT NULL DEFAULT '',
+                    last_summary TEXT NOT NULL DEFAULT '',
+                    visit_count INTEGER NOT NULL DEFAULT 1,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+                """
+            )
 
             # 3. Knowledge base table (pgvector if available, else JSON float array fallback)
             if _pgvector_enabled:
@@ -362,6 +384,8 @@ CORE RESPONSIBILITIES:
    - Book appointments using book_appointment (collect patient name, phone number, doctor, date, time slot, and brief reason)
    - Look up existing appointments using get_appointments
    - Cancel existing appointments using cancel_appointment
+   - Recall returning patient preferences using recall_patient_memory once they share their phone number
+   - Save patient preferences (preferred doctor, language, accessibility, allergies) using save_patient_memory
 3. Always speak naturally and concisely. Never read raw JSON or markdown formatting out loud.
 
 GROUNDING RULE:
@@ -465,6 +489,31 @@ VOICE_TOOL_DECLARATIONS = [
                     "required": ["symptoms_summary"],
                 },
             },
+            {
+                "name": "recall_patient_memory",
+                "description": "Recall persistent long-term memory (name, preferred doctor, notes, last summary) for a returning caller by phone number.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "patient_phone": {"type": "STRING", "description": "Caller phone number."},
+                    },
+                    "required": ["patient_phone"],
+                },
+            },
+            {
+                "name": "save_patient_memory",
+                "description": "Save or update long-term preferences for a patient so future calls remember them.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "patient_phone": {"type": "STRING", "description": "Caller phone number."},
+                        "patient_name": {"type": "STRING", "description": "Patient name."},
+                        "preferred_doctor": {"type": "STRING", "description": "Preferred doctor name, if stated."},
+                        "preferences_note": {"type": "STRING", "description": "Allergies, accessibility, or timing preference."},
+                    },
+                    "required": ["patient_phone"],
+                },
+            },
         ]
     }
 ]
@@ -509,6 +558,14 @@ class WebhookSettingsRequest(BaseModel):
     enabled: bool = Field(default=True)
 
 
+class SaveMemoryRequest(BaseModel):
+    patient_phone: str = Field(..., min_length=4, max_length=40)
+    patient_name: str = Field(default="", max_length=120)
+    preferred_doctor: str = Field(default="", max_length=120)
+    preferences_note: str = Field(default="", max_length=400)
+    last_summary: str = Field(default="", max_length=400)
+
+
 # ---------------------------------------------------------------------------
 # Core & Voice Token Routes
 # ---------------------------------------------------------------------------
@@ -516,11 +573,12 @@ class WebhookSettingsRequest(BaseModel):
 def health_check():
     return {
         "status": "healthy",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "backend": "FastAPI on Vercel",
         "live_model": DEFAULT_LIVE_MODEL,
         "langgraph_enabled": HAS_LANGGRAPH,
         "pgvector_enabled": _pgvector_enabled,
+        "mcp_endpoint": "/api/py/mcp",
         "has_gemini_key": bool(os.getenv("GEMINI_API_KEY")),
         "has_database_url": bool(
             os.getenv("DATABASE_URL")
@@ -646,6 +704,7 @@ def delete_knowledge_doc(doc_id: int):
 def search_knowledge(
     query: str = Query(..., min_length=2),
     top_k: int = Query(default=3, ge=1, le=10),
+    mode: str = Query(default="hybrid", pattern=r"^(hybrid|vector|bm25)$"),
 ):
     ensure_db()
     q_vec = embed_text(query, prefer_api=False)
@@ -662,39 +721,100 @@ def search_knowledge(
                         title,
                         category,
                         content,
-                        ROUND((1 - (embedding <=> %s::vector))::numeric, 4)::float AS similarity_score
+                        (1 - (embedding <=> %s::vector))::float AS vector_score
                     FROM clinic_knowledge
                     ORDER BY embedding <=> %s::vector
-                    LIMIT %s;
+                    LIMIT 30;
                     """,
-                    (vec_lit, vec_lit, top_k),
+                    (vec_lit, vec_lit),
                 )
-                results = cur.fetchall()
+                rows = cur.fetchall()
+                vector_scores = [float(r.get("vector_score") or 0.0) for r in rows]
             else:
                 cur.execute("SELECT id, title, category, content, embedding FROM clinic_knowledge;")
                 rows = cur.fetchall()
-                scored = []
-                for r in rows:
-                    emb = r.get("embedding") or []
-                    score = cosine_similarity(q_vec, emb) if emb else 0.0
-                    scored.append(
-                        {
-                            "id": r["id"],
-                            "title": r["title"],
-                            "category": r["category"],
-                            "content": r["content"],
-                            "similarity_score": round(score, 4),
-                        }
-                    )
-                scored.sort(key=lambda x: x["similarity_score"], reverse=True)
-                results = scored[:top_k]
+                vector_scores = [
+                    cosine_similarity(q_vec, r.get("embedding") or []) if (r.get("embedding") or []) else 0.0
+                    for r in rows
+                ]
 
+    results = hybrid_rrf_rerank(query=query, docs=rows, vector_scores=vector_scores, top_k=top_k, mode=mode)
     latency_ms = int((time.perf_counter() - start) * 1000)
     return {
         "query": query,
-        "engine": "neon-pgvector" if _pgvector_enabled else "python-cosine",
+        "mode": mode,
+        "engine": ("neon-pgvector" if _pgvector_enabled else "python-cosine") + ("+bm25+rrf" if mode == "hybrid" else ""),
         "latency_ms": latency_ms,
         "results": results,
+    }
+
+
+@app.post("/api/py/knowledge/ingest", status_code=201)
+async def ingest_knowledge_document(
+    title: str = Form(..., min_length=2),
+    category: str = Form(default="Uploaded Doc"),
+    text_content: str = Form(default=""),
+    file: Optional[UploadFile] = File(default=None),
+):
+    """Chunks & embeds a long text document or uploaded PDF/TXT/MD file into clinic_knowledge."""
+    ensure_db()
+    raw_text = (text_content or "").strip()
+
+    if file is not None:
+        data = await file.read()
+        fname = (file.filename or "").lower()
+        if fname.endswith(".pdf"):
+            try:
+                raw_text = extract_text_from_pdf_bytes(data)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Could not parse PDF: {exc}")
+        else:
+            raw_text = data.decode("utf-8", errors="ignore").strip()
+
+    if not raw_text:
+        raise HTTPException(status_code=400, detail="Provide either text_content or a PDF/TXT/MD file.")
+
+    chunks = chunk_text(raw_text, chunk_size=450, overlap=80)
+    inserted_docs = []
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            for idx, chunk in enumerate(chunks, start=1):
+                chunk_title = title.strip() if len(chunks) == 1 else f"{title.strip()} [Part {idx}/{len(chunks)}]"
+                vec = embed_text(f"{chunk_title} {category} {chunk}", prefer_api=False)
+                if _pgvector_enabled:
+                    cur.execute(
+                        """
+                        INSERT INTO clinic_knowledge (title, category, content, embedding)
+                        VALUES (%s, %s, %s, %s::vector)
+                        ON CONFLICT (title) DO UPDATE
+                          SET category = EXCLUDED.category,
+                              content = EXCLUDED.content,
+                              embedding = EXCLUDED.embedding
+                        RETURNING id, title, category, content, created_at;
+                        """,
+                        (chunk_title, category.strip(), chunk, vector_to_pg_literal(vec)),
+                    )
+                else:
+                    import json as _json
+                    cur.execute(
+                        """
+                        INSERT INTO clinic_knowledge (title, category, content, embedding)
+                        VALUES (%s, %s, %s, %s::jsonb)
+                        ON CONFLICT (title) DO UPDATE
+                          SET category = EXCLUDED.category,
+                              content = EXCLUDED.content,
+                              embedding = EXCLUDED.embedding
+                        RETURNING id, title, category, content, created_at;
+                        """,
+                        (chunk_title, category.strip(), chunk, _json.dumps(vec)),
+                    )
+                inserted_docs.append(cur.fetchone())
+        conn.commit()
+
+    return {
+        "source_title": title.strip(),
+        "chunks_created": len(inserted_docs),
+        "docs": inserted_docs,
     }
 
 
@@ -901,7 +1021,7 @@ def list_calls():
                     id, duration_sec, transcript, summary, is_emergency, appointment_id,
                     intent, urgency, confidence, needs_review, review_status,
                     followup_message, setup_latency_ms, tool_calls_count,
-                    est_cost_usd, workflow_engine, staff_note, created_at
+                    est_cost_usd, workflow_engine, staff_note, audit_notes, agent_trace, created_at
                 FROM call_logs
                 ORDER BY created_at DESC
                 LIMIT 30;
@@ -925,6 +1045,7 @@ def create_call_log(payload: CreateCallLogRequest):
         duration_sec=payload.duration_sec,
     )
 
+    import json as _json
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -933,14 +1054,14 @@ def create_call_log(payload: CreateCallLogRequest):
                     duration_sec, transcript, summary, is_emergency, appointment_id,
                     intent, urgency, confidence, needs_review, review_status,
                     followup_message, setup_latency_ms, tool_calls_count,
-                    est_cost_usd, workflow_engine
+                    est_cost_usd, workflow_engine, audit_notes, agent_trace
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
                 RETURNING
                     id, duration_sec, transcript, summary, is_emergency, appointment_id,
                     intent, urgency, confidence, needs_review, review_status,
                     followup_message, setup_latency_ms, tool_calls_count,
-                    est_cost_usd, workflow_engine, staff_note, created_at;
+                    est_cost_usd, workflow_engine, staff_note, audit_notes, agent_trace, created_at;
                 """,
                 (
                     payload.duration_sec,
@@ -957,7 +1078,9 @@ def create_call_log(payload: CreateCallLogRequest):
                     payload.setup_latency_ms,
                     payload.tool_calls_count,
                     est_cost,
-                    wf.get("engine", "langgraph"),
+                    wf.get("engine", "langgraph-multi-agent"),
+                    wf.get("audit_notes", ""),
+                    _json.dumps(wf.get("agent_trace") or []),
                 ),
             )
             call = cur.fetchone()
@@ -1005,6 +1128,7 @@ def reprocess_call_workflow(call_id: int):
                 duration_sec=int(existing.get("duration_sec") or 0),
             )
 
+            import json as _json
             cur.execute(
                 """
                 UPDATE call_logs
@@ -1016,13 +1140,15 @@ def reprocess_call_workflow(call_id: int):
                     review_status = %s,
                     is_emergency = %s,
                     followup_message = %s,
-                    workflow_engine = %s
+                    workflow_engine = %s,
+                    audit_notes = %s,
+                    agent_trace = %s::jsonb
                 WHERE id = %s
                 RETURNING
                     id, duration_sec, transcript, summary, is_emergency, appointment_id,
                     intent, urgency, confidence, needs_review, review_status,
                     followup_message, setup_latency_ms, tool_calls_count,
-                    est_cost_usd, workflow_engine, staff_note, created_at;
+                    est_cost_usd, workflow_engine, staff_note, audit_notes, agent_trace, created_at;
                 """,
                 (
                     wf["summary"],
@@ -1033,7 +1159,9 @@ def reprocess_call_workflow(call_id: int):
                     wf["review_status"],
                     bool(wf["is_emergency"]),
                     wf["followup_message"],
-                    wf.get("engine", "langgraph"),
+                    wf.get("engine", "langgraph-multi-agent"),
+                    wf.get("audit_notes", ""),
+                    _json.dumps(wf.get("agent_trace") or []),
                     call_id,
                 ),
             )
@@ -1203,3 +1331,121 @@ def get_analytics():
         "pgvector_enabled": _pgvector_enabled,
         "langgraph_enabled": HAS_LANGGRAPH,
     }
+
+
+# ---------------------------------------------------------------------------
+# Long-Term Patient Memory Routes
+# ---------------------------------------------------------------------------
+@app.get("/api/py/memory")
+def list_patient_memories():
+    ensure_db()
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, patient_phone, patient_name, preferred_doctor,
+                       preferences_note, last_summary, visit_count, updated_at
+                FROM patient_memory
+                ORDER BY updated_at DESC
+                LIMIT 50;
+                """
+            )
+            memories = cur.fetchall()
+    return {"memories": memories}
+
+
+@app.get("/api/py/memory/{patient_phone}")
+def recall_patient_memory(patient_phone: str):
+    ensure_db()
+    phone = patient_phone.strip()
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, patient_phone, patient_name, preferred_doctor,
+                       preferences_note, last_summary, visit_count, updated_at
+                FROM patient_memory
+                WHERE patient_phone = %s
+                LIMIT 1;
+                """,
+                (phone,),
+            )
+            row = cur.fetchone()
+    if not row:
+        return {"found": False, "memory": None}
+    return {"found": True, "memory": row}
+
+
+@app.post("/api/py/memory", status_code=201)
+def save_patient_memory(payload: SaveMemoryRequest):
+    ensure_db()
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO patient_memory
+                    (patient_phone, patient_name, preferred_doctor, preferences_note, last_summary, visit_count)
+                VALUES (%s, %s, %s, %s, %s, 1)
+                ON CONFLICT (patient_phone) DO UPDATE SET
+                    patient_name = CASE WHEN EXCLUDED.patient_name <> '' THEN EXCLUDED.patient_name ELSE patient_memory.patient_name END,
+                    preferred_doctor = CASE WHEN EXCLUDED.preferred_doctor <> '' THEN EXCLUDED.preferred_doctor ELSE patient_memory.preferred_doctor END,
+                    preferences_note = CASE WHEN EXCLUDED.preferences_note <> '' THEN EXCLUDED.preferences_note ELSE patient_memory.preferences_note END,
+                    last_summary = CASE WHEN EXCLUDED.last_summary <> '' THEN EXCLUDED.last_summary ELSE patient_memory.last_summary END,
+                    visit_count = patient_memory.visit_count + 1,
+                    updated_at = NOW()
+                RETURNING id, patient_phone, patient_name, preferred_doctor,
+                          preferences_note, last_summary, visit_count, updated_at;
+                """,
+                (
+                    payload.patient_phone.strip(),
+                    payload.patient_name.strip(),
+                    payload.preferred_doctor.strip(),
+                    payload.preferences_note.strip(),
+                    payload.last_summary.strip(),
+                ),
+            )
+            mem = cur.fetchone()
+        conn.commit()
+    return {"saved": True, "memory": mem}
+
+
+# ---------------------------------------------------------------------------
+# Model Context Protocol (MCP) JSON-RPC 2.0 Server Endpoint
+# ---------------------------------------------------------------------------
+def _execute_mcp_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    if name == "search_clinic_kb":
+        return search_knowledge(
+            query=str(args.get("query", "")),
+            top_k=int(args.get("top_k", 3)),
+            mode="hybrid",
+        )
+    if name == "list_doctors":
+        return list_doctors()
+    if name == "check_available_slots":
+        return check_slots(
+            doctor_id=int(args.get("doctor_id", 0)),
+            date=str(args.get("date", "")),
+        )
+    if name == "get_appointments":
+        return list_appointments(query=args.get("query"))
+    if name == "recall_patient_memory":
+        return recall_patient_memory(patient_phone=str(args.get("patient_phone", "")))
+    raise ValueError(f"Unsupported tool: {name}")
+
+
+@app.get("/api/py/mcp")
+def mcp_info():
+    """Human-readable MCP server discovery metadata."""
+    return {
+        "protocol": "Model Context Protocol (MCP) JSON-RPC 2.0",
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "endpoint": "/api/py/mcp",
+        "tools": MCP_TOOLS,
+    }
+
+
+@app.post("/api/py/mcp")
+async def mcp_rpc(request: Request):
+    """Handles standard MCP JSON-RPC 2.0 requests (initialize, tools/list, tools/call)."""
+    payload = await request.json()
+    return handle_mcp_request(payload, _execute_mcp_tool)

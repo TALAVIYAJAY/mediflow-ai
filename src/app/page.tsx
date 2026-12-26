@@ -78,7 +78,20 @@ interface CallLog {
   est_cost_usd?: number;
   workflow_engine?: string;
   staff_note?: string;
+  audit_notes?: string;
+  agent_trace?: Array<{ agent: string; action: string }>;
   created_at: string;
+}
+
+interface PatientMemory {
+  id: number;
+  patient_phone: string;
+  patient_name: string;
+  preferred_doctor: string;
+  preferences_note: string;
+  last_summary: string;
+  visit_count: number;
+  updated_at: string;
 }
 
 interface KnowledgeDoc {
@@ -87,6 +100,9 @@ interface KnowledgeDoc {
   category: string;
   content: string;
   similarity_score?: number;
+  vector_score?: number;
+  bm25_score?: number;
+  rrf_score?: number;
 }
 
 interface WebhookSettings {
@@ -137,6 +153,7 @@ type HubTab =
   | "hitl"
   | "knowledge"
   | "webhooks"
+  | "memory"
   | "doctors"
   | "calls";
 
@@ -164,12 +181,16 @@ export default function HomePage() {
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [calls, setCalls] = useState<CallLog[]>([]);
   const [kbDocs, setKbDocs] = useState<KnowledgeDoc[]>([]);
+  const [memories, setMemories] = useState<PatientMemory[]>([]);
   const [kbSearchQuery, setKbSearchQuery] = useState("");
+  const [kbSearchMode, setKbSearchMode] = useState<"hybrid" | "vector" | "bm25">("hybrid");
   const [kbSearchResults, setKbSearchResults] = useState<KnowledgeDoc[] | null>(null);
   const [kbSearchMeta, setKbSearchMeta] = useState<string | null>(null);
   const [newDocTitle, setNewDocTitle] = useState("");
   const [newDocCategory, setNewDocCategory] = useState("Policies");
   const [newDocContent, setNewDocContent] = useState("");
+  const [ingestFile, setIngestFile] = useState<File | null>(null);
+  const [ingesting, setIngesting] = useState(false);
 
   const [whSettings, setWhSettings] = useState<WebhookSettings>({
     target_url: "",
@@ -192,7 +213,7 @@ export default function HomePage() {
     setLoadingDb(true);
     setDbError(null);
     try {
-      const [docRes, apptRes, callRes, kbRes, whCfgRes, whEvtRes, anRes] =
+      const [docRes, apptRes, callRes, kbRes, whCfgRes, whEvtRes, anRes, memRes] =
         await Promise.all([
           fetch("/api/py/doctors"),
           fetch("/api/py/appointments"),
@@ -201,9 +222,10 @@ export default function HomePage() {
           fetch("/api/py/webhooks/settings"),
           fetch("/api/py/webhooks/events"),
           fetch("/api/py/analytics"),
+          fetch("/api/py/memory"),
         ]);
 
-      const [docJ, apptJ, callJ, kbJ, whCfgJ, whEvtJ, anJ] = await Promise.all([
+      const [docJ, apptJ, callJ, kbJ, whCfgJ, whEvtJ, anJ, memJ] = await Promise.all([
         docRes.json(),
         apptRes.json(),
         callRes.json(),
@@ -211,6 +233,7 @@ export default function HomePage() {
         whCfgRes.json(),
         whEvtRes.json(),
         anRes.json(),
+        memRes.json(),
       ]);
 
       if (!docRes.ok) throw new Error(docJ.detail || "Could not load doctors");
@@ -220,6 +243,7 @@ export default function HomePage() {
       setAppointments(apptJ.appointments || []);
       setCalls(callJ.calls || []);
       setKbDocs(kbJ.docs || []);
+      setMemories(memJ.memories || []);
       if (whCfgJ.settings) setWhSettings(whCfgJ.settings);
       setWhEvents(whEvtJ.events || []);
       if (anRes.ok) setAnalytics(anJ);
@@ -394,32 +418,40 @@ export default function HomePage() {
     e.preventDefault();
     if (!kbSearchQuery.trim()) return;
     const res = await fetch(
-      `/api/py/knowledge/search?query=${encodeURIComponent(kbSearchQuery.trim())}&top_k=3`
+      `/api/py/knowledge/search?query=${encodeURIComponent(kbSearchQuery.trim())}&top_k=3&mode=${kbSearchMode}`
     );
     const json = await res.json();
     if (res.ok) {
       setKbSearchResults(json.results || []);
-      setKbSearchMeta(`${json.engine} • ${json.latency_ms} ms`);
+      setKbSearchMeta(`${json.engine} (${json.mode}) • ${json.latency_ms} ms`);
     }
   };
 
   const handleAddKbDoc = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newDocTitle.trim() || !newDocContent.trim()) return;
-    const res = await fetch("/api/py/knowledge", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        title: newDocTitle.trim(),
-        category: newDocCategory.trim() || "General",
-        content: newDocContent.trim(),
-      }),
-    });
-    if (res.ok) {
+    if (!newDocTitle.trim() || (!newDocContent.trim() && !ingestFile)) return;
+    setIngesting(true);
+    try {
+      const form = new FormData();
+      form.append("title", newDocTitle.trim());
+      form.append("category", newDocCategory.trim() || "Uploaded Doc");
+      if (ingestFile) {
+        form.append("file", ingestFile);
+      } else {
+        form.append("text_content", newDocContent.trim());
+      }
+      const res = await fetch("/api/py/knowledge/ingest", { method: "POST", body: form });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.detail || "Failed to ingest document");
       setNewDocTitle("");
       setNewDocContent("");
-      flashNotice("Knowledge doc embedded & saved to Neon pgvector.");
+      setIngestFile(null);
+      flashNotice(`Ingested ${json.chunks_created} chunk(s) into Neon pgvector.`);
       loadClinicData();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Ingestion failed");
+    } finally {
+      setIngesting(false);
     }
   };
 
@@ -547,8 +579,16 @@ export default function HomePage() {
             </span>
             <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900 border border-slate-800 text-slate-300">
               <Cpu className="w-3.5 h-3.5 text-violet-400" />
-              {health.langgraph_enabled ? "LangGraph" : "Workflow"}
+              {health.langgraph_enabled ? "Multi-Agent" : "Workflow"}
             </span>
+            <a
+              href="/api/py/mcp"
+              target="_blank"
+              rel="noreferrer"
+              className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-slate-900 hover:bg-slate-800 text-emerald-300 border border-slate-800 transition"
+            >
+              MCP
+            </a>
             <a
               href="/api/py/docs"
               target="_blank"
@@ -869,6 +909,7 @@ export default function HomePage() {
                 { id: "appointments", label: `Appointments (${appointments.length})`, icon: Calendar },
                 { id: "hitl", label: `HITL Queue (${pendingHitlCount})`, icon: ShieldAlert },
                 { id: "knowledge", label: `Knowledge RAG (${kbDocs.length})`, icon: BookOpen },
+                { id: "memory", label: `Memory (${memories.length})`, icon: Database },
                 { id: "webhooks", label: `Automations (${whEvents.length})`, icon: Webhook },
                 { id: "calls", label: `Call Logs (${calls.length})`, icon: History },
                 { id: "doctors", label: `Doctors (${doctors.length})`, icon: Stethoscope },
@@ -1014,7 +1055,25 @@ export default function HomePage() {
                       </div>
                     </div>
                     <p className="text-xs text-slate-200 mt-2">{c.summary}</p>
-                    {c.followup_message && (
+                    {c.audit_notes && (
+                    <p className="mt-2 text-[11px] text-violet-300/90 bg-violet-950/30 border border-violet-500/20 rounded-lg px-2.5 py-1.5">
+                      <strong>Compliance Auditor:</strong> {c.audit_notes}
+                    </p>
+                  )}
+                  {Array.isArray(c.agent_trace) && c.agent_trace.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-1.5 text-[10px]">
+                      {c.agent_trace.map((step, i) => (
+                        <span
+                          key={i}
+                          className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-slate-300 font-mono"
+                          title={step.action}
+                        >
+                          {i + 1}. {step.agent}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {c.followup_message && (
                       <p className="text-[11px] text-slate-400 mt-1">{c.followup_message}</p>
                     )}
                   </div>
@@ -1023,22 +1082,31 @@ export default function HomePage() {
             )
           ) : activeTab === "knowledge" ? (
             <div className="space-y-5">
-              {/* Semantic Search Tester */}
+              {/* Semantic Search Tester (Hybrid BM25 + Vector + RRF) */}
               <form onSubmit={handleSearchKb} className="flex flex-wrap gap-2">
                 <div className="relative flex-1 min-w-[220px]">
                   <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
                   <input
                     value={kbSearchQuery}
                     onChange={(e) => setKbSearchQuery(e.target.value)}
-                    placeholder="Test pgvector RAG search (e.g. Star Health cashless, ECG prep, fees)..."
+                    placeholder="Test Hybrid BM25 + pgvector RRF search (e.g. Star Health cashless, ECG prep)..."
                     className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
                   />
                 </div>
+                <select
+                  value={kbSearchMode}
+                  onChange={(e) => setKbSearchMode(e.target.value as "hybrid" | "vector" | "bm25")}
+                  className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                >
+                  <option value="hybrid">Hybrid (RRF)</option>
+                  <option value="vector">Dense Vector</option>
+                  <option value="bm25">BM25 Lexical</option>
+                </select>
                 <button
                   type="submit"
                   className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium cursor-pointer"
                 >
-                  Search Vectors
+                  Search
                 </button>
                 {kbSearchResults && (
                   <button
@@ -1058,16 +1126,16 @@ export default function HomePage() {
                 <div className="rounded-2xl border border-indigo-500/30 bg-indigo-950/20 p-4 space-y-2.5">
                   <div className="flex items-center justify-between text-[11px]">
                     <span className="font-semibold text-indigo-300">
-                      Top {kbSearchResults.length} Vector Matches
+                      Top {kbSearchResults.length} Matches
                     </span>
                     <span className="font-mono text-slate-400">{kbSearchMeta}</span>
                   </div>
                   {kbSearchResults.map((doc) => (
                     <div key={doc.id} className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 text-xs">
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-semibold text-white">{doc.title}</span>
-                        <span className="font-mono text-[11px] text-emerald-400">
-                          score: {doc.similarity_score?.toFixed(3)}
+                        <span className="font-mono text-[10px] text-emerald-400">
+                          vec:{doc.vector_score?.toFixed(3)} • bm25:{doc.bm25_score?.toFixed(2)} • rrf:{doc.rrf_score?.toFixed(4)}
                         </span>
                       </div>
                       <p className="text-slate-400 mt-1">{doc.content}</p>
@@ -1076,35 +1144,47 @@ export default function HomePage() {
                 </div>
               )}
 
-              {/* Add Knowledge Doc */}
+              {/* Chunk & Ingest PDF / Text Document */}
               <form
                 onSubmit={handleAddKbDoc}
-                className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4 grid grid-cols-1 md:grid-cols-12 gap-2.5"
+                className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4 space-y-2.5"
               >
-                <input
-                  value={newDocTitle}
-                  onChange={(e) => setNewDocTitle(e.target.value)}
-                  placeholder="Title (e.g. Sunday Lab Timings)"
-                  className="md:col-span-4 px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
-                />
-                <input
-                  value={newDocCategory}
-                  onChange={(e) => setNewDocCategory(e.target.value)}
-                  placeholder="Category"
-                  className="md:col-span-2 px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
-                />
-                <input
-                  value={newDocContent}
-                  onChange={(e) => setNewDocContent(e.target.value)}
-                  placeholder="Policy or FAQ content to embed into Neon pgvector..."
-                  className="md:col-span-4 px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
-                />
-                <button
-                  type="submit"
-                  className="md:col-span-2 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" /> Add & Embed
-                </button>
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
+                  <input
+                    value={newDocTitle}
+                    onChange={(e) => setNewDocTitle(e.target.value)}
+                    placeholder="Document title (e.g. Clinic Policy Manual)"
+                    className="md:col-span-4 px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                  />
+                  <input
+                    value={newDocCategory}
+                    onChange={(e) => setNewDocCategory(e.target.value)}
+                    placeholder="Category"
+                    className="md:col-span-2 px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                  />
+                  <input
+                    value={newDocContent}
+                    onChange={(e) => setNewDocContent(e.target.value)}
+                    placeholder="Paste long text (auto-chunked with overlap) OR attach PDF/TXT below..."
+                    className="md:col-span-6 px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <input
+                    type="file"
+                    accept=".pdf,.txt,.md"
+                    onChange={(e) => setIngestFile(e.target.files?.[0] || null)}
+                    className="text-[11px] text-slate-400 file:mr-3 file:py-1 file:px-3 file:rounded-lg file:border-0 file:bg-slate-800 file:text-slate-200 file:text-[11px] file:cursor-pointer"
+                  />
+                  <button
+                    type="submit"
+                    disabled={ingesting}
+                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    {ingesting ? "Chunking..." : "Chunk, Embed & Ingest"}
+                  </button>
+                </div>
               </form>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-72 overflow-y-auto pr-1">
@@ -1130,6 +1210,38 @@ export default function HomePage() {
                 ))}
               </div>
             </div>
+          ) : activeTab === "memory" ? (
+            memories.length === 0 ? (
+              <p className="text-xs text-slate-500 py-6 text-center">
+                No persistent patient memories saved yet. During a call, Maya can call{" "}
+                <code className="text-indigo-300">save_patient_memory</code> &amp;{" "}
+                <code className="text-indigo-300">recall_patient_memory</code> by phone number.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {memories.map((m) => (
+                  <div key={m.id} className="p-4 rounded-2xl bg-slate-950/70 border border-slate-800 text-xs space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-white">
+                        {m.patient_name || "Unknown Caller"} ({m.patient_phone})
+                      </span>
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300">
+                        {m.visit_count} visit(s)
+                      </span>
+                    </div>
+                    {m.preferred_doctor && (
+                      <p className="text-cyan-300">Preferred: {m.preferred_doctor}</p>
+                    )}
+                    {m.preferences_note && (
+                      <p className="text-slate-300">Notes: {m.preferences_note}</p>
+                    )}
+                    {m.last_summary && (
+                      <p className="text-slate-500">Last call: {m.last_summary}</p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )
           ) : activeTab === "webhooks" ? (
             <div className="space-y-5">
               <form onSubmit={handleSaveWebhook} className="rounded-2xl border border-slate-800 bg-slate-950/70 p-4 space-y-3">
@@ -1319,6 +1431,24 @@ export default function HomePage() {
                       </button>
                     </div>
                   </div>
+                  {c.audit_notes && (
+                    <p className="mt-2 text-[11px] text-violet-300/90 bg-violet-950/30 border border-violet-500/20 rounded-lg px-2.5 py-1.5">
+                      <strong>Compliance Auditor:</strong> {c.audit_notes}
+                    </p>
+                  )}
+                  {Array.isArray(c.agent_trace) && c.agent_trace.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-1.5 text-[10px]">
+                      {c.agent_trace.map((step, i) => (
+                        <span
+                          key={i}
+                          className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-slate-300 font-mono"
+                          title={step.action}
+                        >
+                          {i + 1}. {step.agent}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                   {c.followup_message && (
                     <p className="mt-2 text-[11px] text-emerald-300/90 bg-emerald-950/30 border border-emerald-500/20 rounded-lg px-2.5 py-1.5">
                       <strong>Draft Follow-up:</strong> {c.followup_message}

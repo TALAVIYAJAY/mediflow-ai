@@ -574,9 +574,28 @@ export class GeminiLiveVoiceClient {
     switch (name) {
       case "search_clinic_kb": {
         const query = encodeURIComponent(String(args.query ?? ""));
-        const res = await fetch(`/api/py/knowledge/search?query=${query}&top_k=3`);
+        const res = await fetch(`/api/py/knowledge/search?query=${query}&top_k=3&mode=hybrid`);
         const json = await res.json();
         if (!res.ok) throw new Error(json.detail || json.error || "Failed to search clinic KB");
+        return json;
+      }
+
+      case "recall_patient_memory": {
+        const phone = encodeURIComponent(String(args.patient_phone ?? ""));
+        const res = await fetch(`/api/py/memory/${phone}`);
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.detail || json.error || "Failed to recall memory");
+        return json;
+      }
+
+      case "save_patient_memory": {
+        const res = await fetch("/api/py/memory", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(args),
+        });
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.detail || json.error || "Failed to save memory");
         return json;
       }
 

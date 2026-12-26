@@ -17,7 +17,7 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
       - name: Python syntax check
-        run: python -m py_compile api/index.py api/rag.py api/webhooks.py api/workflow.py evals/run_evals.py
+        run: python -m py_compile api/index.py api/rag.py api/webhooks.py api/workflow.py api/mcp_server.py evals/run_evals.py
       - name: Run offline AI evaluation harness
         run: python evals/run_evals.py
 
